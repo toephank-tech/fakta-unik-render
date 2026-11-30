@@ -1,0 +1,112 @@
+name: sadtalker
+
+on:
+  workflow_dispatch:
+    inputs:
+      materials_file_id:
+        description: "Google Drive file id of materials zip (source.png + audio.wav)"
+        required: true
+        type: string
+      slug:
+        description: "Output name slug"
+        required: true
+        type: string
+      size:
+        description: "SadTalker model size (256 or 512)"
+        required: false
+        default: "256"
+        type: string
+      enhancer:
+        description: "Face enhancer: gfpgan or leave empty"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  sadtalker:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: sadtalker-pip-v1
+
+      - name: Clone SadTalker
+        run: |
+          git clone --depth 1 https://github.com/OpenTalker/SadTalker.git sadtalker
+          cd sadtalker && git rev-parse HEAD
+
+      - name: Cache checkpoints
+        uses: actions/cache@v4
+        with:
+          path: |
+            sadtalker/checkpoints
+            sadtalker/gfpgan/weights
+          key: sadtalker-ckpts-v1
+
+      - name: Install PyTorch CPU
+        run: |
+          pip install --upgrade pip
+          pip install torch==1.12.1+cpu torchvision==0.13.1+cpu --extra-index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install SadTalker requirements
+        working-directory: sadtalker
+        run: |
+          pip install "numpy==1.23.5"
+          pip install -r requirements.txt
+
+      - name: Download checkpoints
+        working-directory: sadtalker
+        run: |
+          if [ ! -f checkpoints/SadTalker_V0.0.2_256.safetensors ] && [ ! -f checkpoints/SadTalker_V0.0.2_512.safetensors ]; then
+            bash scripts/download_models.sh
+          fi
+          ls -la checkpoints || true
+          ls -la gfpgan/weights || true
+
+      - name: Download materials from Drive
+        run: |
+          pip install gdown
+          mkdir -p work
+          gdown "https://drive.google.com/uc?id=${{ inputs.materials_file_id }}" -O work/materials.zip
+          cd work && unzip -o materials.zip && ls -la
+
+      - name: Run SadTalker
+        working-directory: sadtalker
+        run: |
+          EXTRA=""
+          if [ -n "${{ inputs.enhancer }}" ]; then EXTRA="--enhancer ${{ inputs.enhancer }}"; fi
+          python inference.py \
+            --driven_audio ../work/audio.wav \
+            --source_image ../work/source.png \
+            --checkpoint_dir ./checkpoints \
+            --result_dir ../work/results \
+            --cpu --size ${{ inputs.size }} --preprocess crop $EXTRA
+          ls -la ../work/results
+
+      - name: Prepare output
+        run: |
+          mkdir -p out
+          f=$(ls work/results/*.mp4 | head -n 1)
+          echo "result file: $f"
+          cp "$f" "out/${{ inputs.slug }}.mp4"
+          ffprobe -v error -show_entries format=duration -show_entries stream=codec_name,width,height,r_frame_rate -of default=noprint_wrappers=1 "out/${{ inputs.slug }}.mp4" | tee out/probe.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.slug }}
+          path: out/
+          retention-days: 1
