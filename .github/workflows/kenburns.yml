@@ -25,7 +25,7 @@ jobs:
       - name: Download materials
         run: |
           pip install -q gdown
-          gdown --id "${{ inputs.materials_file_id }}" -O materials.zip
+          gdown "${{ inputs.materials_file_id }}" -O materials.zip
           mkdir -p work && cd work && unzip -q ../materials.zip && ls -la
 
       - name: Assemble slideshow
