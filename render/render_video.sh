@@ -11,6 +11,8 @@
 #      final assembly — the demuxer -c copy path once produced a missing
 #      scene + black tail on this pipeline)
 #   5. Pass 2: burn ASS subtitles with the `ass` filter + mux final_mix audio
+#      (optional music bed from config "music" + "music_db": looped, faded,
+#      mixed music_db dB below the narration with amix normalize=0)
 #   5b. Loudnorm two-pass to -14 LUFS / true peak <= -1 dB (measured, with
 #       a volume trim + re-measure if TP is still above -1.0 dB)
 #   6. QC with ffprobe (fail hard) + a warn-only per-scene movement check,
@@ -112,6 +114,8 @@ print(f"CFG_SCENE_SECONDS={cfg.get('scene_seconds', 10)}")
 print(f"CFG_AUDIO={q(cfg['audio'])}")
 print(f"CFG_SUBS={q(cfg['subs'])}")
 print(f"CFG_OUTPUT={q(cfg['output'])}")
+print(f"CFG_MUSIC={q(cfg.get('music', ''))}")
+print(f"CFG_MUSIC_DB={cfg.get('music_db', -30)}")
 default_ss = cfg.get('scene_seconds', 10)
 scenes = sorted(cfg['scenes'], key=lambda s: s['n'])
 parts = []
@@ -147,6 +151,10 @@ assert mi == list(range(1, len(mi) + 1)), f"motion_index must be 1..{len(mi)} in
 # Scenes without "seconds" default to scene_seconds (default 10).
 total = sum(s.get('seconds', default_ss) for s in scenes)
 assert abs(cfg['duration'] - total) <= 0.5, f"duration {cfg['duration']} != sum of scene seconds {total}"
+# optional music bed: file in the materials zip + level in dB below narration
+if cfg.get('music'):
+    mdb = cfg.get('music_db', -30)
+    assert -60 <= mdb <= 0, f"music_db must be -60..0, got {mdb}"
 PYEOF
 )" || fail "config.json parse failed (see the python error above)"
 eval "$CFG_PY"
@@ -162,6 +170,10 @@ within "$DURATION" "$CFG_DURATION" 0.5 \
 [[ -z "$OUTPUT" ]] && OUTPUT="$CFG_OUTPUT"
 [[ -f "$WORKDIR/$CFG_AUDIO" ]] || fail "audio file missing: $WORKDIR/$CFG_AUDIO"
 [[ -f "$WORKDIR/$CFG_SUBS" ]]  || fail "subtitle file missing: $WORKDIR/$CFG_SUBS"
+if [[ -n "$CFG_MUSIC" ]]; then
+  [[ -f "$WORKDIR/$CFG_MUSIC" ]] || fail "music file missing: $WORKDIR/$CFG_MUSIC"
+  log "music bed: $CFG_MUSIC at ${CFG_MUSIC_DB} dB below narration"
+fi
 
 # Subtitle sanity: PlayRes must match the target resolution, and a double
 # backslash (\\N) in the ASS file shows up as a stray backslash on screen.
@@ -320,14 +332,31 @@ ffmpeg -y -v error -threads 1 "${INPUTS[@]}" \
 check_duration "$BUILD/silent.mp4" "$EXPECTED_DURATION" 0.15 "pass 1 silent"
 
 # ---------------- step 5: pass 2 — burn ASS subtitles + mux audio ----------------
+# With a music bed (config "music"): the bed is looped, trimmed to the video
+# length, faded in/out, and mixed music_db dB below the narration with amix
+# normalize=0 (relative levels preserved); the loudnorm step afterwards
+# normalises the whole mix to -14 LUFS. Without music the old command runs.
 FINAL="$OUTDIR/$OUTPUT"
-log "pass 2: ass burn + audio -> $FINAL (threads 2)"
-ffmpeg -y -v error -threads 2 \
-  -i "$BUILD/silent.mp4" -i "$WORKDIR/$CFG_AUDIO" \
-  -filter_complex "[0:v]ass=$WORKDIR/$CFG_SUBS[vout]" \
-  -map "[vout]" -map 1:a \
-  -c:v libx264 -crf 18 -preset fast -pix_fmt yuv420p \
-  -c:a aac -b:a 192k -shortest -movflags +faststart "$FINAL"
+if [[ -n "$CFG_MUSIC" ]]; then
+  MUSIC_VOL="$(awk -v db="$CFG_MUSIC_DB" 'BEGIN { printf "%.6f", 10^(db/20) }')"
+  MUSIC_FADE_OUT="$(awk -v d="$EXPECTED_DURATION" 'BEGIN { printf "%.3f", d - 3 }')"
+  log "pass 2: ass burn + narration + music bed ($CFG_MUSIC at ${CFG_MUSIC_DB} dB, vol $MUSIC_VOL) -> $FINAL (threads 2)"
+  ffmpeg -y -v error -threads 2 \
+    -i "$BUILD/silent.mp4" -i "$WORKDIR/$CFG_AUDIO" \
+    -stream_loop -1 -i "$WORKDIR/$CFG_MUSIC" \
+    -filter_complex "[0:v]ass=$WORKDIR/$CFG_SUBS[vout];[1:a]anull[nar];[2:a]atrim=0:${EXPECTED_DURATION},afade=t=in:st=0:d=2,afade=t=out:st=${MUSIC_FADE_OUT}:d=3,volume=${MUSIC_VOL}[mus];[nar][mus]amix=inputs=2:duration=first:normalize=0[aout]" \
+    -map "[vout]" -map "[aout]" \
+    -c:v libx264 -crf 18 -preset fast -pix_fmt yuv420p \
+    -c:a aac -b:a 192k -shortest -movflags +faststart "$FINAL"
+else
+  log "pass 2: ass burn + audio -> $FINAL (threads 2)"
+  ffmpeg -y -v error -threads 2 \
+    -i "$BUILD/silent.mp4" -i "$WORKDIR/$CFG_AUDIO" \
+    -filter_complex "[0:v]ass=$WORKDIR/$CFG_SUBS[vout]" \
+    -map "[vout]" -map 1:a \
+    -c:v libx264 -crf 18 -preset fast -pix_fmt yuv420p \
+    -c:a aac -b:a 192k -shortest -movflags +faststart "$FINAL"
+fi
 
 # ---------------- step 5b: loudnorm to -14 LUFS / TP <= -1 dB ----------------
 # Two-pass loudnorm on $FINAL. The filter TP target is -2.0 dB because true
@@ -403,6 +432,7 @@ fi
   echo "QC report — $SLUG ($MODE mode)"
   echo "comp: $COMP | ${WIDTH}x${HEIGHT} 30fps | expected: ${EXPECTED_DURATION}s"
   echo "output: $OUTPUT"
+  if [[ -n "$CFG_MUSIC" ]]; then echo "music: $CFG_MUSIC at ${CFG_MUSIC_DB} dB below narration"; fi
   free -m
 } >> "$QC_REPORT"
 
