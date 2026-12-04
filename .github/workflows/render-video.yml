@@ -36,11 +36,10 @@ on:
         default: "none"
         type: string
       duration:
-        description: "Video duration in seconds (90 = Shorts, 150 = kids long-form, 180 = long-form)"
+        description: "Video duration in seconds, free value (90 = Shorts, 150 = kids long-form, 180 = long-form, e.g. 1309.17 for a long image-based video). Must match config.json duration (+/- 0.5s)."
         required: true
         default: "180"
-        type: choice
-        options: ["90", "120", "150", "180"]
+        type: string
       width:
         description: "Output width in px (1080 for Shorts, 1920 for landscape)"
         required: true
@@ -52,7 +51,7 @@ on:
         default: "1080"
         type: string
       mode:
-        description: "smoke = first AI scene + first motion scene only (20s end-to-end test; full-AI videos: first two AI scenes); full = whole video"
+        description: "smoke = first two scenes in config order only, any type (end-to-end test); full = whole video"
         required: true
         default: "full"
         type: choice
@@ -67,7 +66,7 @@ jobs:
   render:
     name: Render ${{ inputs.slug }} (${{ inputs.mode }})
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 360
     steps:
       - name: Check out repo
         uses: actions/checkout@v4

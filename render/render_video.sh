@@ -5,10 +5,14 @@
 #   1. Remotion: render the motion composition in 900-frame chunks, --concurrency=1
 #   2. Join the chunks, cut one 10.000s motion segment per motion scene
 #   3. Pre-convert every AI clip to the target resolution / 30 fps
+#   3b. Render every image scene with a Ken Burns zoompan (focus-centred,
+#       1.00->2.00 zoom-in or 2.00->1.00 zoom-out, per-scene seconds)
 #   4. Pass 1: concat FILTER re-encode (never the concat demuxer for the
 #      final assembly — the demuxer -c copy path once produced a missing
 #      scene + black tail on this pipeline)
 #   5. Pass 2: burn ASS subtitles with the `ass` filter + mux final_mix audio
+#   5b. Loudnorm two-pass to -14 LUFS / true peak <= -1 dB (measured, with
+#       a volume trim + re-measure if TP is still above -1.0 dB)
 #   6. QC with ffprobe (fail hard) + a warn-only per-scene movement check,
 #      write qc_report.txt next to the finished MP4
 #
@@ -17,9 +21,15 @@
 # zip (written by package.sh on the VM). The two must agree; a mismatch
 # fails fast so a wrong dispatch never renders the wrong video.
 #
+# Scene lengths: every scene in config.json may carry its own "seconds"
+# (float). The total duration must equal the sum of the scene seconds
+# (+/- 0.5s); a scene without "seconds" defaults to scene_seconds
+# (default 10). Motion scenes are the exception: the Remotion comp timeline
+# is 300 frames (10s) per motion scene, so a motion scene must be 10s.
+#
 # Usage:
 #   bash render_video.sh --workdir DIR --remotion-dir DIR --comp ID --slug SLUG \
-#     --duration 90|180 --width W --height H --mode full|smoke \
+#     --duration SECONDS --width W --height H --mode full|smoke \
 #     [--output NAME.mp4] [--outdir DIR] [--chunk-frames 900]
 #
 # Exit codes: 0 = rendered + QC passed; 1 = any step or QC check failed.
@@ -74,13 +84,20 @@ check_duration() { # check_duration FILE EXPECTED TOL LABEL
   log "$4 OK: ${d}s"
 }
 
+# Scene entries in CFG_SCENES look like "n:type:value:seconds" (ai/motion)
+# or "n:image:file:seconds:focus_x:focus_y:direction" (image).
+# parse_entry ENTRY sets S_N S_TYPE S_VAL S_SECS S_FX S_FY S_DIR.
+parse_entry() {
+  IFS=':' read -r S_N S_TYPE S_VAL S_SECS S_FX S_FY S_DIR <<< "$1"
+}
+
 log "== render_video.sh start: slug=$SLUG comp=$COMP ${WIDTH}x${HEIGHT} ${DURATION}s mode=$MODE =="
 free -m | tee -a "$QC_REPORT"
 
 # ---------------- read config.json ----------------
 CONFIG="$WORKDIR/config.json"
 [[ -f "$CONFIG" ]] || fail "config.json not found in $WORKDIR (materials zip layout wrong?)"
-eval "$(python3 - "$CONFIG" <<'PYEOF'
+CFG_PY="$(python3 - "$CONFIG" <<'PYEOF'
 import json, shlex, sys
 cfg = json.load(open(sys.argv[1]))
 def q(v): return shlex.quote(str(v))
@@ -95,13 +112,29 @@ print(f"CFG_SCENE_SECONDS={cfg.get('scene_seconds', 10)}")
 print(f"CFG_AUDIO={q(cfg['audio'])}")
 print(f"CFG_SUBS={q(cfg['subs'])}")
 print(f"CFG_OUTPUT={q(cfg['output'])}")
+default_ss = cfg.get('scene_seconds', 10)
 scenes = sorted(cfg['scenes'], key=lambda s: s['n'])
 parts = []
 for s in scenes:
+    secs = s.get('seconds', default_ss)
+    if secs <= 0:
+        raise SystemExit(f"scene {s['n']}: seconds must be > 0, got {secs}")
     if s['type'] == 'ai':
-        parts.append(f"{s['n']}:ai:{s['file']}")
+        parts.append(f"{s['n']}:ai:{s['file']}:{secs}")
     elif s['type'] == 'motion':
-        parts.append(f"{s['n']}:motion:{s['motion_index']}")
+        # Remotion timeline is 300 frames (10s) per motion scene; a motion
+        # scene with any other length cannot be cut from the comp.
+        if abs(secs - 10) > 0.05:
+            raise SystemExit(f"scene {s['n']}: motion scenes must be 10s (Remotion comp is 300 frames per motion scene), got {secs}")
+        parts.append(f"{s['n']}:motion:{s['motion_index']}:{secs}")
+    elif s['type'] == 'image':
+        fx = s.get('focus_x', 0.5); fy = s.get('focus_y', 0.5)
+        direction = s.get('direction', 'in')
+        if not (0 <= fx <= 1 and 0 <= fy <= 1):
+            raise SystemExit(f"scene {s['n']}: focus_x/focus_y must be 0..1, got {fx},{fy}")
+        if direction not in ('in', 'out'):
+            raise SystemExit(f"scene {s['n']}: direction must be in|out, got {direction}")
+        parts.append(f"{s['n']}:image:{s['file']}:{secs}:{fx}:{fy}:{direction}")
     else:
         raise SystemExit(f"unknown scene type: {s['type']}")
 print("CFG_SCENES=" + q(" ".join(parts)))
@@ -110,18 +143,22 @@ ns = [s['n'] for s in scenes]
 assert ns == list(range(1, len(scenes) + 1)), f"scene numbers must cover 1..{len(scenes)}: {ns}"
 mi = [s['motion_index'] for s in scenes if s['type'] == 'motion']
 assert mi == list(range(1, len(mi) + 1)), f"motion_index must be 1..{len(mi)} in order: {mi}"
-assert cfg['duration'] == len(scenes) * cfg.get('scene_seconds', 10), "duration != scene_count * scene_seconds"
+# total duration must equal the sum of per-scene seconds (+/- 0.5s).
+# Scenes without "seconds" default to scene_seconds (default 10).
+total = sum(s.get('seconds', default_ss) for s in scenes)
+assert abs(cfg['duration'] - total) <= 0.5, f"duration {cfg['duration']} != sum of scene seconds {total}"
 PYEOF
-)"
+)" || fail "config.json parse failed (see the python error above)"
+eval "$CFG_PY"
 
 # ---------------- cross-check dispatch inputs vs config ----------------
 [[ "$COMP" == "$CFG_COMP" ]]     || fail "dispatch comp ($COMP) != config comp ($CFG_COMP)"
 [[ "$SLUG" == "$CFG_SLUG" ]]     || fail "dispatch slug ($SLUG) != config slug ($CFG_SLUG)"
-[[ "$DURATION" == "$CFG_DURATION" ]] || fail "dispatch duration ($DURATION) != config duration ($CFG_DURATION)"
+within "$DURATION" "$CFG_DURATION" 0.5 \
+  || fail "dispatch duration ($DURATION) != config duration ($CFG_DURATION) (+/- 0.5)"
 [[ "$WIDTH" == "$CFG_WIDTH" ]]   || fail "dispatch width ($WIDTH) != config width ($CFG_WIDTH)"
 [[ "$HEIGHT" == "$CFG_HEIGHT" ]] || fail "dispatch height ($HEIGHT) != config height ($CFG_HEIGHT)"
 [[ "$CFG_FPS" == "30" ]]         || fail "config fps is $CFG_FPS; this pipeline only supports 30 fps"
-[[ "$CFG_SCENE_SECONDS" == "10" ]] || fail "config scene_seconds is $CFG_SCENE_SECONDS; this pipeline only supports 10s scenes"
 [[ -z "$OUTPUT" ]] && OUTPUT="$CFG_OUTPUT"
 [[ -f "$WORKDIR/$CFG_AUDIO" ]] || fail "audio file missing: $WORKDIR/$CFG_AUDIO"
 [[ -f "$WORKDIR/$CFG_SUBS" ]]  || fail "subtitle file missing: $WORKDIR/$CFG_SUBS"
@@ -135,46 +172,31 @@ PLAYRES_Y="$(grep -m1 '^PlayResY:' "$WORKDIR/$CFG_SUBS" | cut -d: -f2 | tr -d ' 
 if grep -q '\\\\N' "$WORKDIR/$CFG_SUBS"; then
   fail "subs.ass contains a double backslash (\\\\N) — fix it on the VM before rendering"
 fi
-log "config OK: $CFG_SCENE_COUNT scenes, audio=$CFG_AUDIO, subs=$CFG_SUBS, output=$OUTPUT"
+log "config OK: $CFG_SCENE_COUNT scenes, duration=${CFG_DURATION}s, audio=$CFG_AUDIO, subs=$CFG_SUBS, output=$OUTPUT"
 
 # ---------------- choose the scenes to render ----------------
-# Full mode: every scene. Smoke mode: first AI scene + first motion scene
-# (in config order) = 20 s end-to-end, proving Remotion + ffmpeg + ass burn.
-# Full-AI videos have no motion scenes, so smoke renders the first TWO AI
-# scenes instead (still 20 s, still proving ffmpeg + ass burn + audio mux).
+# Full mode: every scene. Smoke mode: the FIRST TWO scenes in config order,
+# whatever their type — the end-to-end test (Remotion + ffmpeg + ass burn
+# when a motion scene is among them, ffmpeg + ass burn + audio mux otherwise).
 SCENE_LIST="$CFG_SCENES"
 EXPECTED_DURATION="$DURATION"
 if [[ "$MODE" == "smoke" ]]; then
-  FIRST_AI=""; SECOND_AI=""; FIRST_MOTION=""
-  for entry in $CFG_SCENES; do
-    n="${entry%%:*}"; rest="${entry#*:}"; type="${rest%%:*}"
-    if [[ "$type" == "ai" ]]; then
-      if [[ -z "$FIRST_AI" ]]; then FIRST_AI="$entry";
-      elif [[ -z "$SECOND_AI" ]]; then SECOND_AI="$entry"; fi
-    fi
-    if [[ "$type" == "motion" && -z "$FIRST_MOTION" ]]; then FIRST_MOTION="$entry"; fi
+  SCENE_LIST="$(echo "$CFG_SCENES" | tr ' ' '\n' | head -n 2 | tr '\n' ' ')"
+  [[ "$(echo "$SCENE_LIST" | wc -w)" -ge 2 ]] \
+    || fail "smoke mode needs at least two scenes in config.json"
+  EXPECTED_DURATION=0
+  for entry in $SCENE_LIST; do
+    parse_entry "$entry"
+    EXPECTED_DURATION="$(awk -v a="$EXPECTED_DURATION" -v b="$S_SECS" 'BEGIN { printf "%.3f", a + b }')"
   done
-  if [[ -n "$FIRST_MOTION" ]]; then
-    # V3 combo: first AI scene + first motion scene (20s), config order kept.
-    [[ -n "$FIRST_AI" && -n "$FIRST_MOTION" ]] \
-      || fail "smoke mode needs at least one AI scene and one motion scene in config.json"
-    n_ai="${FIRST_AI%%:*}"; n_mo="${FIRST_MOTION%%:*}"
-    if (( n_ai < n_mo )); then SCENE_LIST="$FIRST_AI $FIRST_MOTION"; else SCENE_LIST="$FIRST_MOTION $FIRST_AI"; fi
-  else
-    # Full-AI video (no motion scenes): first TWO AI scenes (20s).
-    [[ -n "$FIRST_AI" && -n "$SECOND_AI" ]] \
-      || fail "smoke mode needs at least two AI scenes in config.json"
-    SCENE_LIST="$FIRST_AI $SECOND_AI"
-  fi
-  EXPECTED_DURATION=20
-  log "smoke mode: rendering scenes [$SCENE_LIST] only (20s)"
+  log "smoke mode: rendering first two scenes [$SCENE_LIST] (expected ${EXPECTED_DURATION}s)"
 fi
 
 # Which motion scenes are needed (motion_index values, 1-based in comp order)
 MOTION_NEEDED=""
 for entry in $SCENE_LIST; do
-  rest="${entry#*:}"; type="${rest%%:*}"; val="${rest#*:}"
-  [[ "$type" == "motion" ]] && MOTION_NEEDED="$MOTION_NEEDED $val"
+  parse_entry "$entry"
+  [[ "$S_TYPE" == "motion" ]] && MOTION_NEEDED="$MOTION_NEEDED $S_VAL"
 done
 MOTION_NEEDED="$(echo "$MOTION_NEEDED" | xargs)"  # trim
 TOTAL_MOTION_SCENES="$(echo "$CFG_SCENES" | tr ' ' '\n' | grep -c ':motion:' || true)"
@@ -186,7 +208,14 @@ log "motion scenes needed (motion_index): ${MOTION_NEEDED:-none} of $TOTAL_MOTIO
 # memory stays low; chunk 0 always covers the first motion scene.
 if [[ -n "$MOTION_NEEDED" ]]; then
   if [[ "$MODE" == "smoke" ]]; then
-    MAX_FRAME=299
+    # Only render up to the highest motion scene actually needed
+    # (usually motion_index 1 -> frames 0-299).
+    MAX_MOTION_IDX=0
+    for entry in $SCENE_LIST; do
+      parse_entry "$entry"
+      if [[ "$S_TYPE" == "motion" && "$S_VAL" -gt "$MAX_MOTION_IDX" ]]; then MAX_MOTION_IDX="$S_VAL"; fi
+    done
+    MAX_FRAME=$(( MAX_MOTION_IDX * 300 - 1 ))
   else
     MAX_FRAME=$(( TOTAL_MOTION_SCENES * 300 - 1 ))
   fi
@@ -221,34 +250,63 @@ if [[ -n "$MOTION_NEEDED" ]]; then
     "$(awk -v m="$MAX_FRAME" 'BEGIN { printf "%.3f", (m + 1) / 30 }')" 0.2 "joined motion"
 
   for entry in $SCENE_LIST; do
-    n="${entry%%:*}"; rest="${entry#*:}"; type="${rest%%:*}"; val="${rest#*:}"
-    [[ "$type" == "motion" ]] || continue
-    SSTART=$(( (val - 1) * 10 ))
-    log "cut motion segment scene $n (motion_index $val, ${SSTART}s) -> seg/seg_s${n}.mp4"
+    parse_entry "$entry"
+    [[ "$S_TYPE" == "motion" ]] || continue
+    SSTART=$(( (S_VAL - 1) * 10 ))
+    log "cut motion segment scene $S_N (motion_index $S_VAL, ${SSTART}s) -> seg/seg_s${S_N}.mp4"
     ffmpeg -y -v error -ss "$SSTART" -t 10 -i "$BUILD/motion_full.mp4" \
-      -c:v libx264 -crf 18 -preset fast -pix_fmt yuv420p -an "$BUILD/seg/seg_s${n}.mp4"
-    check_duration "$BUILD/seg/seg_s${n}.mp4" 10 0.05 "motion seg s${n}"
+      -c:v libx264 -crf 18 -preset fast -pix_fmt yuv420p -an "$BUILD/seg/seg_s${S_N}.mp4"
+    check_duration "$BUILD/seg/seg_s${S_N}.mp4" 10 0.05 "motion seg s${S_N}"
   done
 fi
 
 # ---------------- step 3: pre-convert AI clips ----------------
 for entry in $SCENE_LIST; do
-  n="${entry%%:*}"; rest="${entry#*:}"; type="${rest%%:*}"; val="${rest#*:}"
-  [[ "$type" == "ai" ]] || continue
-  [[ -f "$WORKDIR/$val" ]] || fail "AI clip missing: $WORKDIR/$val (scene $n)"
-  log "pre-convert AI clip scene $n ($val) -> conv/s${n}.mp4"
-  ffmpeg -y -v error -i "$WORKDIR/$val" \
+  parse_entry "$entry"
+  [[ "$S_TYPE" == "ai" ]] || continue
+  [[ -f "$WORKDIR/$S_VAL" ]] || fail "AI clip missing: $WORKDIR/$S_VAL (scene $S_N)"
+  log "pre-convert AI clip scene $S_N ($S_VAL, ${S_SECS}s) -> conv/s${S_N}.mp4"
+  ffmpeg -y -v error -i "$WORKDIR/$S_VAL" \
     -vf "fps=30,scale=${WIDTH}:${HEIGHT}" -r 30 \
-    -c:v libx264 -crf 18 -preset fast -pix_fmt yuv420p -an "$BUILD/conv/s${n}.mp4"
-  check_duration "$BUILD/conv/s${n}.mp4" 10 0.15 "AI clip s${n}"
+    -c:v libx264 -crf 18 -preset fast -pix_fmt yuv420p -an "$BUILD/conv/s${S_N}.mp4"
+  check_duration "$BUILD/conv/s${S_N}.mp4" "$S_SECS" 0.3 "AI clip s${S_N}"
+done
+
+# ---------------- step 3b: render image scenes (Ken Burns zoompan) ----------------
+# Same zoompan logic as horror-bedtime-tier1 assemble_v3.py (visually
+# validated, user-approved for a 1.00->2.00 zoom): upscale 2x with lanczos
+# first so the 2.00x crop stays sharp, then zoompan with the window centred
+# on the focus point (focus_x*iw, focus_y*ih) at full zoom, clamped in-frame.
+# direction "in"  = zoom 1.00->2.00 towards the focus (z='1+on/N');
+# direction "out" = zoom 2.00->1.00 away from the focus (z='2-on/N'),
+# where on goes 0..N and N = frames-1, so the zoom lands exactly on
+# 2.00 / 1.00 at the last frame.
+for entry in $SCENE_LIST; do
+  parse_entry "$entry"
+  [[ "$S_TYPE" == "image" ]] || continue
+  [[ -f "$WORKDIR/$S_VAL" ]] || fail "image missing: $WORKDIR/$S_VAL (scene $S_N)"
+  [[ "$S_DIR" == "in" || "$S_DIR" == "out" ]] \
+    || fail "image scene $S_N: direction must be in|out, got '$S_DIR'"
+  FRAMES="$(awk -v s="$S_SECS" 'BEGIN { printf "%d", int(s * 30 + 0.5) }')"
+  [[ "$FRAMES" -ge 2 ]] || fail "image scene $S_N: seconds $S_SECS too short (need >= 2 frames)"
+  NFR=$(( FRAMES - 1 ))
+  if [[ "$S_DIR" == "in" ]]; then ZEXPR="z='1+on/${NFR}'"; else ZEXPR="z='2-on/${NFR}'"; fi
+  XEXPR="x='min(max(${S_FX}*iw-iw/zoom/2,0),iw-iw/zoom)'"
+  YEXPR="y='min(max(${S_FY}*ih-ih/zoom/2,0),ih-ih/zoom)'"
+  VF="scale=$(( WIDTH * 2 )):$(( HEIGHT * 2 )):flags=lanczos,zoompan=${ZEXPR}:${XEXPR}:${YEXPR}:d=${FRAMES}:s=${WIDTH}x${HEIGHT}:fps=30"
+  log "image scene $S_N ($S_VAL, ${S_SECS}s, ${S_DIR}, focus ${S_FX},${S_FY}) -> seg/seg_s${S_N}.mp4"
+  ffmpeg -y -v error -loop 1 -i "$WORKDIR/$S_VAL" \
+    -vf "$VF" -frames:v "$FRAMES" \
+    -c:v libx264 -crf 18 -preset fast -pix_fmt yuv420p -an "$BUILD/seg/seg_s${S_N}.mp4"
+  check_duration "$BUILD/seg/seg_s${S_N}.mp4" "$S_SECS" 0.15 "image seg s${S_N}"
 done
 
 # ---------------- step 4: pass 1 — concat FILTER re-encode ----------------
 INPUTS=(); FILTER=""; IDX=0
 for entry in $SCENE_LIST; do
-  n="${entry%%:*}"; rest="${entry#*:}"; type="${rest%%:*}"
-  if [[ "$type" == "ai" ]]; then SRC="$BUILD/conv/s${n}.mp4"; else SRC="$BUILD/seg/seg_s${n}.mp4"; fi
-  [[ -f "$SRC" ]] || fail "segment missing for scene $n: $SRC"
+  parse_entry "$entry"
+  if [[ "$S_TYPE" == "ai" ]]; then SRC="$BUILD/conv/s${S_N}.mp4"; else SRC="$BUILD/seg/seg_s${S_N}.mp4"; fi
+  [[ -f "$SRC" ]] || fail "segment missing for scene $S_N: $SRC"
   INPUTS+=(-i "$SRC")
   FILTER+="[${IDX}:v]fps=30,scale=${WIDTH}:${HEIGHT},setsar=1,setpts=PTS-STARTPTS[v${IDX}];"
   IDX=$(( IDX + 1 ))
@@ -271,6 +329,75 @@ ffmpeg -y -v error -threads 2 \
   -c:v libx264 -crf 18 -preset fast -pix_fmt yuv420p \
   -c:a aac -b:a 192k -shortest -movflags +faststart "$FINAL"
 
+# ---------------- step 5b: loudnorm to -14 LUFS / TP <= -1 dB ----------------
+# Two-pass loudnorm on $FINAL. The filter TP target is -2.0 dB because true
+# peak rises a little after the AAC encode, so the filter aims 1 dB lower.
+# Pass 1 measures; pass 2 applies the measured_* values with linear=true.
+# The finished file is then measured again; if TP > -1.0 dB the volume is
+# trimmed by (TP+1.1) dB (audio only, video copy) and measured once more.
+# All measured values go to the QC report; the run FAILS (step 6) if the
+# final result is outside -14 +/-0.5 LUFS or TP > -1.0 dB.
+measure_loudnorm() { # measure_loudnorm FILE LOGFILE -> prints "input_i input_tp"
+  ffmpeg -y -v info -i "$1" -vn \
+    -af "loudnorm=I=-14:TP=-2.0:LRA=11:print_format=json" -f null - 2> "$2" \
+    || return 1
+  python3 - "$2" <<'PYEOF'
+import json, re, sys
+text = open(sys.argv[1]).read()
+m = re.search(r'\{[^}]*"input_i"[^}]*\}', text, re.S)
+if not m:
+    raise SystemExit("loudnorm JSON not found in measure log")
+j = json.loads(m.group(0))
+print(j["input_i"], j["input_tp"])
+PYEOF
+}
+
+LN_PASS1_LOG="$BUILD/loudnorm_pass1.log"
+ffmpeg -y -v info -i "$FINAL" -vn \
+  -af "loudnorm=I=-14:TP=-2.0:LRA=11:print_format=json" -f null - 2> "$LN_PASS1_LOG" \
+  || fail "loudnorm pass 1 (measure) failed"
+LN_PARSED="$(python3 - "$LN_PASS1_LOG" <<'PYEOF'
+import json, re, shlex, sys
+text = open(sys.argv[1]).read()
+m = re.search(r'\{[^}]*"input_i"[^}]*\}', text, re.S)
+if not m:
+    raise SystemExit("loudnorm JSON not found in pass 1 log")
+j = json.loads(m.group(0))
+for k in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset"):
+    print(f"LN_{k.upper()}={shlex.quote(j[k])}")
+PYEOF
+)" || fail "loudnorm pass 1: could not parse measured values"
+eval "$LN_PARSED"
+log "loudnorm pass 1 measured: I=${LN_INPUT_I} LUFS, TP=${LN_INPUT_TP} dB, LRA=${LN_INPUT_LRA}, thresh=${LN_INPUT_THRESH}, target_offset=${LN_TARGET_OFFSET}"
+
+LN_TMP="$BUILD/loudnorm.mp4"
+ffmpeg -y -v error -i "$FINAL" -map 0:v -map 0:a -c:v copy \
+  -af "loudnorm=I=-14:TP=-2.0:LRA=11:measured_I=${LN_INPUT_I}:measured_TP=${LN_INPUT_TP}:measured_LRA=${LN_INPUT_LRA}:measured_thresh=${LN_INPUT_THRESH}:offset=${LN_TARGET_OFFSET}:linear=true" \
+  -c:a aac -b:a 192k "$LN_TMP" || fail "loudnorm pass 2 failed"
+mv "$LN_TMP" "$FINAL"
+log "loudnorm pass 2 applied (linear=true)"
+
+LN_FINAL_LOG="$BUILD/loudnorm_final.log"
+LN_MEASURED="$(measure_loudnorm "$FINAL" "$LN_FINAL_LOG")" \
+  || fail "loudnorm final measure failed"
+read -r FINAL_I FINAL_TP <<< "$LN_MEASURED"
+log "loudnorm final measured: I=${FINAL_I} LUFS, TP=${FINAL_TP} dB"
+
+LN_TRIM_DB=""
+if awk -v tp="$FINAL_TP" 'BEGIN { exit (tp > -1.0) ? 0 : 1 }'; then
+  LN_TRIM_DB="$(awk -v tp="$FINAL_TP" 'BEGIN { printf "%.2f", tp + 1.1 }')"
+  log "loudnorm: TP ${FINAL_TP} dB > -1.0, trimming volume by ${LN_TRIM_DB} dB (audio only, video copy)"
+  ffmpeg -y -v error -i "$FINAL" -map 0:v -map 0:a -c:v copy \
+    -af "volume=-${LN_TRIM_DB}dB" -c:a aac -b:a 192k "$LN_TMP" \
+    || fail "loudnorm TP trim failed"
+  mv "$LN_TMP" "$FINAL"
+  LN_FINAL2_LOG="$BUILD/loudnorm_final2.log"
+  LN_MEASURED="$(measure_loudnorm "$FINAL" "$LN_FINAL2_LOG")" \
+    || fail "loudnorm post-trim measure failed"
+  read -r FINAL_I FINAL_TP <<< "$LN_MEASURED"
+  log "loudnorm after trim: I=${FINAL_I} LUFS, TP=${FINAL_TP} dB"
+fi
+
 # ---------------- step 6: QC ----------------
 {
   echo "QC report — $SLUG ($MODE mode)"
@@ -291,7 +418,7 @@ ACODEC="$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -
 [[ "$VW" == "$WIDTH" && "$VH" == "$HEIGHT" ]] \
   || fail "QC resolution: ${VW}x${VH}, expected ${WIDTH}x${HEIGHT}"
 [[ "$VFPS" == "30/1" ]] || fail "QC fps: $VFPS, expected 30/1"
-EXPECTED_FRAMES=$(( EXPECTED_DURATION * 30 ))
+EXPECTED_FRAMES="$(awk -v d="$EXPECTED_DURATION" 'BEGIN { printf "%d", int(d * 30 + 0.5) }')"
 if ! within "$VFRAMES" "$EXPECTED_FRAMES" 5; then
   fail "QC frame count: $VFRAMES, expected $EXPECTED_FRAMES"
 fi
@@ -301,41 +428,52 @@ fi
   echo "video: $VCODEC ${VW}x${VH} fps=$VFPS frames=$VFRAMES (expected $EXPECTED_FRAMES)"
   echo "audio: $ACODEC"
   echo "size: $(du -h "$FINAL" | cut -f1)"
+  echo "loudnorm (target -14 LUFS, TP <= -1 dB):"
+  echo "  pass 1 measured: I=${LN_INPUT_I} LUFS, TP=${LN_INPUT_TP} dB, LRA=${LN_INPUT_LRA}, thresh=${LN_INPUT_THRESH}, target_offset=${LN_TARGET_OFFSET}"
+  echo "  pass 2: linear=true, filter TP target -2.0 dB"
+  if [[ -n "$LN_TRIM_DB" ]]; then echo "  TP trim applied: -${LN_TRIM_DB} dB (audio only, video copy)"; fi
+  echo "  final measured: I=${FINAL_I} LUFS, TP=${FINAL_TP} dB"
 } >> "$QC_REPORT"
+if ! within "$FINAL_I" "-14" 0.5; then
+  fail "QC loudness: $FINAL_I LUFS, expected -14 +/- 0.5 LUFS"
+fi
+if awk -v tp="$FINAL_TP" 'BEGIN { exit (tp > -1.0) ? 0 : 1 }'; then
+  fail "QC true peak: $FINAL_TP dB, expected <= -1.0 dB"
+fi
 
-# Movement check (warn-only): each 10s scene block must actually move.
-# Compare a frame at block+1s vs block+9s; PSNR < 5 dB (or identical frames)
-# means the scene is effectively static.
+# Movement check (warn-only): each scene block must actually move.
+# Scene start offsets are cumulative sums of the per-scene seconds, so
+# variable-length scenes are handled. Compare a frame at start+1s vs
+# start+min(9, dur-1)s; PSNR < 5 dB (or identical frames) means the scene
+# is effectively static.
 {
-  echo "movement check (PSNR frame+1s vs frame+9s per scene; warn if < 5 dB):"
+  echo "movement check (PSNR frame+1s vs frame+min(9,dur-1)s per scene; warn if < 5 dB):"
 } >> "$QC_REPORT"
+OFFSET=0
 for entry in $SCENE_LIST; do
-  n="${entry%%:*}"
-  T0=$(( (n - 1) * 10 ))
-  # In smoke mode the assembled clip only contains the chosen scenes, so the
-  # block offset is the position in SCENE_LIST, not the scene number.
-  if [[ "$MODE" == "smoke" ]]; then
-    POS=0
-    for e2 in $SCENE_LIST; do
-      [[ "${e2%%:*}" == "$n" ]] && break
-      POS=$(( POS + 1 ))
-    done
-    T0=$(( POS * 10 ))
-  fi
-  F1="$BUILD/qc_f1.png"; F2="$BUILD/qc_f2.png"
-  ffmpeg -y -v error -ss $(( T0 + 1 )) -i "$FINAL" -frames:v 1 "$F1"
-  ffmpeg -y -v error -ss $(( T0 + 9 )) -i "$FINAL" -frames:v 1 "$F2"
-  PSNR_OUT="$(ffmpeg -i "$F1" -i "$F2" -lavfi psnr -f null - 2>&1 | grep -o 'average:[0-9.]*\|average:inf' | head -1)"
-  PSNR_VAL="${PSNR_OUT#average:}"
-  if [[ "$PSNR_VAL" == "inf" ]]; then
-    echo "  scene $n: WARN identical frames (PSNR inf) — static scene?" >> "$QC_REPORT"
-  elif awk -v p="$PSNR_VAL" 'BEGIN { exit (p < 5) ? 0 : 1 }'; then
-    echo "  scene $n: WARN low movement (PSNR ${PSNR_VAL} dB)" >> "$QC_REPORT"
+  parse_entry "$entry"
+  n="$S_N"; DUR_S="$S_SECS"
+  T0="$OFFSET"
+  T2OFF="$(awk -v d="$DUR_S" 'BEGIN { m = d - 1; if (m > 9) m = 9; printf "%.3f", m }')"
+  if awk -v o="$T2OFF" 'BEGIN { exit (o <= 1.0) ? 0 : 1 }'; then
+    echo "  scene $n: SKIP movement check (scene ${DUR_S}s too short for a 1s-apart comparison)" >> "$QC_REPORT"
   else
-    echo "  scene $n: movement OK (PSNR ${PSNR_VAL} dB)" >> "$QC_REPORT"
+    F1="$BUILD/qc_f1.png"; F2="$BUILD/qc_f2.png"
+    ffmpeg -y -v error -ss "$(awk -v t="$T0" 'BEGIN { printf "%.3f", t + 1 }')" -i "$FINAL" -frames:v 1 "$F1"
+    ffmpeg -y -v error -ss "$(awk -v t="$T0" -v o="$T2OFF" 'BEGIN { printf "%.3f", t + o }')" -i "$FINAL" -frames:v 1 "$F2"
+    PSNR_OUT="$(ffmpeg -i "$F1" -i "$F2" -lavfi psnr -f null - 2>&1 | grep -o 'average:[0-9.]*\|average:inf' | head -1)"
+    PSNR_VAL="${PSNR_OUT#average:}"
+    if [[ "$PSNR_VAL" == "inf" ]]; then
+      echo "  scene $n: WARN identical frames (PSNR inf) — static scene?" >> "$QC_REPORT"
+    elif awk -v p="$PSNR_VAL" 'BEGIN { exit (p < 5) ? 0 : 1 }'; then
+      echo "  scene $n: WARN low movement (PSNR ${PSNR_VAL} dB)" >> "$QC_REPORT"
+    else
+      echo "  scene $n: movement OK (PSNR ${PSNR_VAL} dB)" >> "$QC_REPORT"
+    fi
   fi
+  OFFSET="$(awk -v a="$OFFSET" -v b="$DUR_S" 'BEGIN { printf "%.3f", a + b }')"
 done
 
 echo "PASS" >> "$QC_REPORT"
-log "== DONE: $FINAL (${DUR}s, ${VW}x${VH}, $VFRAMES frames) — QC report: $QC_REPORT =="
+log "== DONE: $FINAL (${DUR}s, ${VW}x${VH}, $VFRAMES frames, ${FINAL_I} LUFS / TP ${FINAL_TP} dB) — QC report: $QC_REPORT =="
 cat "$QC_REPORT"
