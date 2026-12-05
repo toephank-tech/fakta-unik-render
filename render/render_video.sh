@@ -362,8 +362,13 @@ fi
 # Two-pass loudnorm on $FINAL. The filter TP target is -2.0 dB because true
 # peak rises a little after the AAC encode, so the filter aims 1 dB lower.
 # Pass 1 measures; pass 2 applies the measured_* values with linear=true.
-# The finished file is then measured again; if TP > -1.0 dB the volume is
-# trimmed by (TP+1.1) dB (audio only, video copy) and measured once more.
+# The finished file is then measured again; if TP > -1.0 dB the peaks are
+# limited to -1.60 dBFS with alimiter (audio only, video copy) and measured
+# once more. A plain volume cut is NOT used here: it drops integrated
+# loudness 1:1 with the peaks (e.g. TP -0.32 dB needed -0.78 dB, taking
+# I from -14.17 to -14.99 LUFS — below the QC floor). A limiter only
+# touches samples above the limit, so I barely moves (~0.16 dB in tests).
+# level=false is REQUIRED: level=true would boost the signal instead.
 # All measured values go to the QC report; the run FAILS (step 6) if the
 # final result is outside -14 +/-0.5 LUFS or TP > -1.0 dB.
 measure_loudnorm() { # measure_loudnorm FILE LOGFILE -> prints "input_i input_tp"
@@ -414,10 +419,14 @@ log "loudnorm final measured: I=${FINAL_I} LUFS, TP=${FINAL_TP} dB"
 
 LN_TRIM_DB=""
 if awk -v tp="$FINAL_TP" 'BEGIN { exit (tp > -1.0) ? 0 : 1 }'; then
-  LN_TRIM_DB="$(awk -v tp="$FINAL_TP" 'BEGIN { printf "%.2f", tp + 1.1 }')"
-  log "loudnorm: TP ${FINAL_TP} dB > -1.0, trimming volume by ${LN_TRIM_DB} dB (audio only, video copy)"
+  # Fixed -1.60 dBFS limit: true peak after the limiter + AAC re-encode lands
+  # ~0.3-0.5 dB above the limit, so -1.60 keeps TP <= -1.0 dB with margin,
+  # no matter how hot the input peaks were. (A limit derived from the
+  # measured TP would be fragile because the AAC overshoot varies.)
+  LN_TRIM_DB="1.60"
+  log "loudnorm: TP ${FINAL_TP} dB > -1.0, limiting peaks to -1.60 dBFS (alimiter, audio only, video copy)"
   ffmpeg -y -v error -i "$FINAL" -map 0:v -map 0:a -c:v copy \
-    -af "volume=-${LN_TRIM_DB}dB" -c:a aac -b:a 192k "$LN_TMP" \
+    -af "alimiter=limit=-1.60dB:level=false:attack=5:release=50" -c:a aac -b:a 192k "$LN_TMP" \
     || fail "loudnorm TP trim failed"
   mv "$LN_TMP" "$FINAL"
   LN_FINAL2_LOG="$BUILD/loudnorm_final2.log"
@@ -461,7 +470,7 @@ fi
   echo "loudnorm (target -14 LUFS, TP <= -1 dB):"
   echo "  pass 1 measured: I=${LN_INPUT_I} LUFS, TP=${LN_INPUT_TP} dB, LRA=${LN_INPUT_LRA}, thresh=${LN_INPUT_THRESH}, target_offset=${LN_TARGET_OFFSET}"
   echo "  pass 2: linear=true, filter TP target -2.0 dB"
-  if [[ -n "$LN_TRIM_DB" ]]; then echo "  TP trim applied: -${LN_TRIM_DB} dB (audio only, video copy)"; fi
+  if [[ -n "$LN_TRIM_DB" ]]; then echo "  TP limiter applied: peaks capped at -${LN_TRIM_DB} dBFS (alimiter, audio only, video copy)"; fi
   echo "  final measured: I=${FINAL_I} LUFS, TP=${FINAL_TP} dB"
 } >> "$QC_REPORT"
 if ! within "$FINAL_I" "-14" 0.5; then
