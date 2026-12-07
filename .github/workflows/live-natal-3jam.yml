@@ -1,0 +1,63 @@
+# Live Natal 3 jam (YouTube Live) — stream the Christmas compilation on loop.
+#
+# Why this exists: the production VM cannot stream to YouTube — its egress
+# proxy kills RTMP (port 1935) and RTMPS tunnels. A GitHub-hosted
+# ubuntu-latest runner has direct internet access, so ffmpeg can reach
+# YouTube's RTMP ingest from there. The repo is public, so Actions minutes
+# are free and a single job may run up to 6 hours.
+#
+# The video (582 MB, 60:39) is downloaded from Google Drive with gdown
+# (same mechanism as render-video.yml; the file is shared Anyone with the
+# link). It is then looped with ffmpeg -stream_loop -1 and -c copy
+# (no re-encode) for the requested duration (default 10800 s = 3 h).
+#
+# The stream key is NEVER in this file. It lives in the repo secret
+# YOUTUBE_STREAM_KEY and is referenced only as ${{ secrets.YOUTUBE_STREAM_KEY }}.
+# GitHub masks secret values in the run logs.
+#
+# Dispatch from the VM with:
+#   python3 ~/workspace/custom-connectors/custom.github/bin/gh.py dispatch \
+#     --repo toephank-tech/fakta-unik-render --workflow live-natal-3jam.yml --ref main
+
+name: Live Natal 3 jam (YouTube)
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_file_id:
+        description: "Google Drive file ID of the video (must be shared: Anyone with the link can view)"
+        required: false
+        default: "1hiZrJOV5lz0bhxcCRwDhknuMzHHbb8kK"
+        type: string
+      duration_seconds:
+        description: "Stream duration in seconds (10800 = 3 hours)"
+        required: false
+        default: "10800"
+        type: string
+
+jobs:
+  live:
+    name: Stream to YouTube Live
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    steps:
+      - name: Install ffmpeg and gdown
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python3 -m pip install --break-system-packages --quiet gdown
+          ffmpeg -version | head -1
+          gdown --version
+
+      - name: Download video from Google Drive
+        run: |
+          gdown "${{ inputs.video_file_id }}" -O natal.mp4
+          ls -la natal.mp4
+          ffprobe -v error -show_entries format=duration,size \
+            -of default=noprint_wrappers=1 natal.mp4
+
+      - name: Stream to YouTube Live (loop)
+        run: |
+          ffmpeg -nostdin -re -stream_loop -1 -i natal.mp4 -c copy \
+            -t "${{ inputs.duration_seconds }}" \
+            -f flv "rtmp://a.rtmp.youtube.com/live2/${{ secrets.YOUTUBE_STREAM_KEY }}"
