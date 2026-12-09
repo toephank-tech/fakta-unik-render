@@ -1,0 +1,441 @@
+# Lip-sync Wav2Lip (PyTorch asli) di GitHub Actions untuk SATU klip 10 detik.
+#
+# Alasan: lip-sync audio-driven (Wav2Lip) tidak bisa jalan di VM produksi
+# (RAM ~140 MB bebas, tanpa GPU/torch). Runner ubuntu-22.04 gratis ini punya
+# 7 GB RAM; pola mengikuti workflow render-video.yml dan sadtalker.yml yang
+# sudah berjalan di repo ini (gdown bahan dari Drive, upload-artifact).
+#
+# Cara pakai:
+#   1. Zip bahan (s1_video_only.mp4 + dialog_s1_v3.wav + dialog_s1_16k.wav
+#      + face_detection_yunet_2023mar.onnx), upload ke Drive "what if",
+#      share "Anyone with the link", catat file ID.
+#   2. Dispatch workflow ini dengan materials_file_id + slug.
+#   3. Unduh artifact, verifikasi lip-sync (mulut ikut audio) sebelum dipakai.
+#
+# Catatan: JANGAN pakai model ONNX publik (bluefoxcreation / vnalex) — ketiganya
+# terbukti tidak merespons audio (lihat LIPSYNC-STATUS.md di folder scene1).
+# Di sini dipakai checkpoint PyTorch asli wav2lip_gan.pth dari README resmi
+# Wav2Lip (mirror Hugging Face camenduru/Wav2Lip, fallback SharePoint resmi).
+# Driver dua-wajah di bawah ini adaptasi wav2lip_local_onnx.py yang sudah
+# terbukti jalan lokal (deteksi YuNet + mel numpy + paste-back); yang diganti
+# hanya sesi ONNX -> model PyTorch asli.
+
+name: Lip-sync Wav2Lip (PyTorch) — satu klip
+
+on:
+  workflow_dispatch:
+    inputs:
+      materials_file_id:
+        description: "Google Drive file ID of the materials zip (video + wav + yunet onnx, shared: Anyone with the link)"
+        required: true
+        type: string
+      slug:
+        description: "Slug, e.g. lilin-kecil-s1"
+        required: true
+        default: "lilin-kecil-s1"
+        type: string
+
+jobs:
+  lipsync:
+    name: Lip-sync ${{ inputs.slug }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: lipsync-pip-v1
+
+      - name: Install ffmpeg + PyTorch CPU + deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg unzip
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet torch==1.12.1+cpu torchvision==0.13.1+cpu --extra-index-url https://download.pytorch.org/whl/cpu
+          python3 -m pip install --quiet "numpy==1.23.5" opencv-python-headless==4.8.1.78 onnxruntime==1.17.3 gdown
+          python3 -c "import torch, cv2, onnxruntime, numpy; print('torch', torch.__version__, '| numpy', numpy.__version__, '| cv2', cv2.__version__)"
+
+      - name: Clone Wav2Lip (model code only)
+        run: |
+          git clone --depth 1 https://github.com/Rudrabha/Wav2Lip.git wav2lip
+          ls wav2lip
+          test -f wav2lip/models.py
+
+      - name: Download wav2lip_gan checkpoint
+        uses: actions/cache@v4
+        with:
+          path: wav2lip/checkpoints
+          key: lipsync-wav2lip-gan-v1
+      - name: Fetch checkpoint if not cached
+        run: |
+          mkdir -p wav2lip/checkpoints
+          CKPT=wav2lip/checkpoints/wav2lip_gan.pth
+          if [ ! -s "$CKPT" ] || [ "$(stat -c%s "$CKPT")" -lt 100000000 ]; then
+            echo "downloading wav2lip_gan.pth (HF mirror)..."
+            curl -L --fail -o "$CKPT" "https://huggingface.co/camenduru/Wav2Lip/resolve/main/checkpoints/wav2lip_gan.pth" \
+            || curl -L --fail -o "$CKPT" "https://iiitaphyd-my.sharepoint.com/personal/radrabha_m_research_iiit_ac_in/_layouts/15/download.aspx?share=EdjI7bZlgApMqsVoEUUXpLsBxqXbn5z8VTmoxp55YNDcIA"
+          fi
+          ls -la "$CKPT"
+          test "$(stat -c%s "$CKPT")" -gt 100000000
+          python3 -c "import zipfile; z=zipfile.ZipFile('$CKPT'); print('checkpoint zip OK, entries:', len(z.namelist()))"
+
+      - name: Download materials from Google Drive
+        run: |
+          gdown "${{ inputs.materials_file_id }}" -O materials.zip
+          ls -la materials.zip
+          unzip -q materials.zip -d materials
+          find materials -type f | sort
+          test -f materials/s1_video_only.mp4
+          test -f materials/dialog_s1_v3.wav
+          test -f materials/dialog_s1_16k.wav
+          test -f materials/face_detection_yunet_2023mar.onnx
+
+      - name: Write two-face lip-sync driver
+        run: |
+          cat > lipsync_driver.py <<'PYEOF'
+          """Wav2Lip (PyTorch) two-speaker lip-sync for scene 1 — GitHub Actions driver.
+
+          Adapted from wav2lip_local_onnx.py (proven locally: YuNet detection,
+          numpy mel, feathered paste-back). Only the inference backend changes:
+          ONNX session -> the original PyTorch Wav2Lip model (wav2lip_gan.pth).
+          Includes an audio-sensitivity self-check: correlation between mouth-band
+          change and mel energy per frame. The dead ONNX exports scored ~0.10
+          here; a working audio-driven model must score clearly higher.
+          """
+          import argparse, glob, os, sys, time, wave
+          import numpy as np
+          import cv2
+
+          FPS = 24
+          BATCH = 8
+          IMG_SIZE = 96
+
+          # speaker active frame ranges (inclusive): (start_frame, end_frame, name)
+          # L1 Bimo 0.10-3.65s, L2 Clara 3.70-7.28s, L3 Bimo 7.32-10.00s
+          SPEAKERS = [(2, 87, "bimo"), (89, 174, "clara"), (176, 239, "bimo")]
+
+          def speaker_at(frame_idx):
+              for a, b, name in SPEAKERS:
+                  if a <= frame_idx <= b:
+                      return name
+              return None
+
+          # ---------------- mel spectrogram (Wav2Lip audio.py params) ----------------
+          SR = 16000; N_FFT = 800; HOP = 200; WIN = 800; N_MELS = 80; FMIN = 55; FMAX = 7600
+          MIN_DB = -100.0; REF_DB = 20.0
+
+          def _hz_to_mel(hz):
+              return 2595.0 * np.log10(1.0 + hz / 700.0)
+
+          def _mel_to_hz(mel):
+              return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+          def mel_filterbank():
+              fft_freqs = np.linspace(0, SR / 2, N_FFT // 2 + 1)
+              mel_freqs = np.linspace(_hz_to_mel(FMIN), _hz_to_mel(FMAX), N_MELS + 2)
+              hz_freqs = _mel_to_hz(mel_freqs)
+              bins = np.floor((N_FFT + 1) * hz_freqs / SR).astype(int)
+              fb = np.zeros((N_MELS, N_FFT // 2 + 1))
+              for m in range(1, N_MELS + 1):
+                  f_left, f_center, f_right = bins[m - 1], bins[m], bins[m + 1]
+                  if f_center > f_left:
+                      fb[m - 1, f_left:f_center] = (np.arange(f_left, f_center) - f_left) / (f_center - f_left)
+                  if f_right > f_center:
+                      fb[m - 1, f_center:f_right] = (f_right - np.arange(f_center, f_right)) / (f_right - f_center)
+              enorm = 2.0 / (hz_freqs[2:N_MELS + 2] - hz_freqs[:N_MELS])
+              fb *= enorm[:, np.newaxis]
+              return fb
+
+          def stft(wav):
+              pad = N_FFT // 2
+              y = np.pad(wav, pad, mode="reflect")
+              win = np.hanning(N_FFT + 1)[:-1]
+              n_frames = 1 + (len(y) - N_FFT) // HOP
+              shape = (n_frames, N_FFT)
+              strides = (y.strides[0] * HOP, y.strides[0])
+              frames = np.lib.stride_tricks.as_strided(y, shape=shape, strides=strides)
+              spec = np.fft.rfft(frames * win, n=N_FFT, axis=1)
+              return spec.T
+
+          def melspectrogram(wav):
+              D = stft(wav)
+              mel_basis = mel_filterbank()
+              S = mel_basis @ np.abs(D)
+              S_db = 20 * np.log10(np.maximum(1e-5, S)) - REF_DB
+              return np.clip((S_db - MIN_DB) / (-MIN_DB), 0, 1)
+
+          # ---------------- face detection (YuNet ONNX) ----------------
+          ydet = None
+          _ydet_in = None
+
+          def init_detector(yunet_path):
+              global ydet, _ydet_in
+              import onnxruntime as ort
+              ydet = ort.InferenceSession(yunet_path, providers=["CPUExecutionProvider"],
+                                          sess_options=ort.SessionOptions())
+              _ydet_in = ydet.get_inputs()[0].name
+
+          def detect_faces(img, conf_thresh=0.6, nms_thresh=0.4):
+              h, w = img.shape[:2]
+              resized = cv2.resize(img, (640, 640))
+              blob = resized.transpose(2, 0, 1)[None].astype(np.float32)
+              outs = ydet.run(None, {_ydet_in: blob})
+              names = [o.name for o in ydet.get_outputs()]
+              d = dict(zip(names, outs))
+              boxes, scores = [], []
+              for s in (8, 16, 32):
+                  grid = 640 // s
+                  cls = d[f"cls_{s}"][0, :, 0]
+                  obj = d[f"obj_{s}"][0, :, 0]
+                  bb = d[f"bbox_{s}"][0]
+                  sc = cls * obj
+                  for i in np.where(sc > conf_thresh)[0]:
+                      r, c = divmod(int(i), grid)
+                      cx = (bb[i][0] + c) * s
+                      cy = (bb[i][1] + r) * s
+                      bw = np.exp(bb[i][2]) * s
+                      bh = np.exp(bb[i][3]) * s
+                      boxes.append([cx - bw / 2, cy - bh / 2, bw, bh])
+                      scores.append(float(sc[i]))
+              if not boxes:
+                  return []
+              keep = cv2.dnn.NMSBoxes(boxes, scores, conf_thresh, nms_thresh)
+              out = []
+              for k in (keep.flatten() if len(keep) else []):
+                  x, y, bw, bh = boxes[k]
+                  out.append((int(x * w / 640), int(y * h / 640), int(bw * w / 640), int(bh * h / 640)))
+              return out
+
+          def pad_box(box, img_w, img_h, frac=0.08):
+              x, y, w, h = box
+              px, py = int(w * frac), int(h * frac)
+              x1 = max(0, x - px); y1 = max(0, y - py)
+              x2 = min(img_w, x + w + px); y2 = min(img_h, y + h + py)
+              return (x1, y1, x2 - x1, y2 - y1)
+
+          # ---------------- Wav2Lip (PyTorch) ----------------
+          def load_wav2lip(checkpoint_path, wav2lip_dir):
+              import torch
+              sys.path.insert(0, os.path.abspath(wav2lip_dir))
+              from models import Wav2Lip
+              model = Wav2Lip()
+              ckpt = torch.load(checkpoint_path, map_location="cpu")
+              s = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
+              new_s = {k.replace("module.", ""): v for k, v in s.items()}
+              model.load_state_dict(new_s)
+              print("wav2lip checkpoint loaded:", checkpoint_path, flush=True)
+              return model.eval()
+
+          # ---------------- main ----------------
+          def main():
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--video", required=True)
+              ap.add_argument("--audio16", required=True)
+              ap.add_argument("--yunet", required=True)
+              ap.add_argument("--checkpoint", required=True)
+              ap.add_argument("--wav2lip-dir", default="wav2lip")
+              ap.add_argument("--frames-in", default="frames_in")
+              ap.add_argument("--frames-out", default="frames_out")
+              args = ap.parse_args()
+              t0 = time.time()
+
+              with wave.open(args.audio16, "rb") as wf:
+                  n = wf.getnframes()
+                  raw = wf.readframes(n)
+              wav = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+              print("wav samples:", len(wav), "dur:", len(wav) / SR, flush=True)
+              mel = melspectrogram(wav)
+              print("mel shape:", mel.shape, "range:", mel.min(), mel.max(), flush=True)
+              mel_idx_mult = 80.0 / FPS
+
+              import torch
+              model = load_wav2lip(args.checkpoint, args.wav2lip_dir)
+              init_detector(args.yunet)
+
+              os.makedirs(args.frames_in, exist_ok=True)
+              cap = cv2.VideoCapture(args.video)
+              vid_fps = cap.get(cv2.CAP_PROP_FPS)
+              frame_files = []
+              i = 0
+              while True:
+                  ok, frame = cap.read()
+                  if not ok:
+                      break
+                  p = os.path.join(args.frames_in, f"f_{i + 1:03d}.jpg")
+                  cv2.imwrite(p, frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                  frame_files.append(p)
+                  i += 1
+              cap.release()
+              nframes = len(frame_files)
+              print(f"extracted {nframes} frames at {vid_fps} fps", flush=True)
+              assert nframes > 0, "no frames extracted"
+
+              # --- pass 1: detect + track faces per frame ---
+              tracks = {"bimo": {}, "clara": {}}
+              prev = {"bimo": None, "clara": None}
+              for idx, f in enumerate(frame_files):
+                  img = cv2.imread(f)
+                  faces = detect_faces(img)
+                  if len(faces) >= 2:
+                      faces = sorted(faces, key=lambda b: b[0])
+                      bimo_box, clara_box = faces[0], faces[1]
+                  elif len(faces) == 1:
+                      cx = faces[0][0] + faces[0][2] / 2
+                      if prev["bimo"] and prev["clara"]:
+                          db = abs(cx - (prev["bimo"][0] + prev["bimo"][2] / 2))
+                          dc = abs(cx - (prev["clara"][0] + prev["clara"][2] / 2))
+                          if db <= dc:
+                              bimo_box, clara_box = faces[0], None
+                          else:
+                              bimo_box, clara_box = None, faces[0]
+                      elif prev["bimo"]:
+                          bimo_box, clara_box = faces[0], None
+                      else:
+                          bimo_box, clara_box = None, faces[0]
+                  else:
+                      bimo_box = clara_box = None
+                  h, w = img.shape[:2]
+                  for name, box in (("bimo", bimo_box), ("clara", clara_box)):
+                      if box is not None:
+                          tracks[name][idx] = pad_box(box, w, h)
+                          prev[name] = tracks[name][idx]
+                      elif prev[name] is not None:
+                          tracks[name][idx] = prev[name]
+                  if idx % 60 == 0:
+                      print(f"detect frame {idx} faces={len(faces)}", flush=True)
+              print("detection done in %.1fs" % (time.time() - t0), flush=True)
+              for name in ("bimo", "clara"):
+                  print(name, "tracked frames:", len(tracks[name]), "first box:", tracks[name].get(0), flush=True)
+
+              def smooth(track):
+                  idxs = sorted(track)
+                  out = {}
+                  for i in idxs:
+                      win = [track[j] for j in range(max(0, i - 2), min(nframes - 1, i + 2) + 1) if j in track]
+                      arr = np.array(win, dtype=float)
+                      out[i] = tuple(np.mean(arr, axis=0).astype(int))
+                  return out
+              tracks = {k: smooth(v) for k, v in tracks.items()}
+
+              # --- pass 2: Wav2Lip inference in batches for active-speaker frames ---
+              os.makedirs(args.frames_out, exist_ok=True)
+              active = [i for i in range(nframes) if speaker_at(i)]
+              print("active frames:", len(active), flush=True)
+              n_done = 0
+              mouth_change, mel_energy = [], []
+              for start in range(0, len(active), BATCH):
+                  chunk = active[start:start + BATCH]
+                  vid_batch, mel_batch, meta = [], [], []
+                  for idx in chunk:
+                      name = speaker_at(idx)
+                      box = tracks[name].get(idx)
+                      if box is None:
+                          continue
+                      img = cv2.imread(frame_files[idx])
+                      x, y, w, h = box
+                      face = img[y:y + h, x:x + w]
+                      face = cv2.resize(face, (IMG_SIZE, IMG_SIZE))
+                      face = face.astype(np.float32) / 255.0
+                      face_masked = face.copy()
+                      face_masked[IMG_SIZE // 2:, :, :] = 0.0
+                      face6 = np.concatenate((face, face_masked), axis=2).transpose(2, 0, 1)
+                      vid_batch.append(face6)
+                      mstart = int(idx * mel_idx_mult)
+                      mchunk = mel[:, mstart:mstart + 16]
+                      if mchunk.shape[1] < 16:
+                          mchunk = np.pad(mchunk, ((0, 0), (0, 16 - mchunk.shape[1])))
+                      mel_batch.append(mchunk[None, :, :].astype(np.float32))
+                      meta.append((idx, name, box, img, face.copy()))
+                  if not vid_batch:
+                      continue
+                  vid_arr = np.stack(vid_batch).astype(np.float32)
+                  mel_arr = np.stack(mel_batch).astype(np.float32)
+                  with torch.no_grad():
+                      out = model(torch.from_numpy(mel_arr), torch.from_numpy(vid_arr)).cpu().numpy()
+                  print(f"batch frames {chunk[0]}-{chunk[-1]} out range [{out.min():.3f},{out.max():.3f}]", flush=True)
+                  for j, (idx, name, box, img, face_orig) in enumerate(meta):
+                      gen = out[j].transpose(1, 2, 0)
+                      gen = np.clip(gen, 0, 1)
+                      mouth_change.append(float(np.mean(np.abs(gen[64:, :, :] - face_orig[64:, :, :]))))
+                      mstart = int(idx * mel_idx_mult)
+                      mel_energy.append(float(np.mean(mel[:, mstart:mstart + 16])))
+                      gen = (gen * 255.0).astype(np.uint8)
+                      x, y, w, h = box
+                      gen_rs = cv2.resize(gen, (w, h))
+                      inner = np.zeros((h, w), dtype=np.float32)
+                      mx = max(2, w // 12); my = max(2, h // 12)
+                      inner[my:h - my, mx:w - mx] = 1.0
+                      mask = cv2.GaussianBlur(inner, (0, 0), sigmaX=max(3, w // 30), sigmaY=max(3, h // 30))
+                      mask3 = mask[:, :, None]
+                      region = img[y:y + h, x:x + w].astype(np.float32)
+                      blended = region * (1 - mask3) + gen_rs.astype(np.float32) * mask3
+                      img[y:y + h, x:x + w] = np.clip(blended, 0, 255).astype(np.uint8)
+                      cv2.imwrite(os.path.join(args.frames_out, f"f_{idx + 1:03d}.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                      n_done += 1
+                  print(f"  wrote {n_done}/{len(active)} in {(time.time()-t0)/60:.1f} min", flush=True)
+
+              for idx in range(nframes):
+                  if speaker_at(idx) is None:
+                      img = cv2.imread(frame_files[idx])
+                      cv2.imwrite(os.path.join(args.frames_out, f"f_{idx + 1:03d}.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+              if len(mouth_change) > 10:
+                  cc = np.corrcoef(np.array(mouth_change), np.array(mel_energy))[0, 1]
+                  print(f"AUDIO-SENSITIVITY CHECK: mouth-change vs mel-energy correlation = {cc:.3f} (dead model scored ~0.10; working model must be clearly higher)", flush=True)
+              print("DONE in %.1f min, total frames out: %d" % ((time.time() - t0) / 60, len(glob.glob(os.path.join(args.frames_out, '*.jpg')))), flush=True)
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python3 -m py_compile lipsync_driver.py && echo "driver compiles OK" && wc -l lipsync_driver.py
+
+      - name: Run two-face lip-sync driver
+        run: |
+          python3 lipsync_driver.py \
+            --video materials/s1_video_only.mp4 \
+            --audio16 materials/dialog_s1_16k.wav \
+            --yunet materials/face_detection_yunet_2023mar.onnx \
+            --checkpoint wav2lip/checkpoints/wav2lip_gan.pth \
+            --wav2lip-dir wav2lip \
+            --frames-in frames_in \
+            --frames-out frames_out
+          ls frames_out | wc -l
+
+      - name: Assemble 1152x768 clip + upscale 1920x1080
+        run: |
+          mkdir -p out
+          ffmpeg -y -v error -framerate 24 -i frames_out/f_%03d.jpg -i materials/dialog_s1_v3.wav \
+            -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 192k -shortest \
+            "out/${{ inputs.slug }}-lipsync-1152.mp4"
+          ffmpeg -y -v error -i "out/${{ inputs.slug }}-lipsync-1152.mp4" \
+            -vf scale=1920:1080:flags=lanczos -c:v libx264 -pix_fmt yuv420p -c:a copy \
+            "out/${{ inputs.slug }}-lipsync-1080p.mp4"
+          ls -la out/
+
+      - name: QC (ffprobe)
+        run: |
+          for f in out/*.mp4; do
+            echo "== $f"
+            ffprobe -v error -show_entries format=duration -show_entries stream=codec_name,width,height,r_frame_rate -of default=noprint_wrappers=1 "$f"
+          done | tee out/probe.txt
+
+      - name: Upload lip-synced clip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.slug }}-lipsync
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
