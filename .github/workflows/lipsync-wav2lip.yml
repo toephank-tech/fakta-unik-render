@@ -73,7 +73,8 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/Rudrabha/Wav2Lip.git wav2lip
           ls wav2lip
-          test -f wav2lip/models.py
+          test -f wav2lip/models/wav2lip.py
+          test -f wav2lip/inference.py
 
       - name: Download wav2lip_gan checkpoint
         uses: actions/cache@v4
