@@ -117,7 +117,7 @@ jobs:
           fi
           if [ ! -s models/face-parse-bisent/79999_iter.pth ]; then
             echo "downloading face-parse-bisent weights (gdown)..."
-            gdown --id 154JgKpzCPW82qINcVieuPH3fZ2e0P812 -O models/face-parse-bisent/79999_iter.pth
+            gdown "https://drive.google.com/uc?id=154JgKpzCPW82qINcVieuPH3fZ2e0P812" -O models/face-parse-bisent/79999_iter.pth
           fi
           if [ ! -s models/face-parse-bisent/resnet18-5c106cde.pth ]; then
             curl -L --fail -o models/face-parse-bisent/resnet18-5c106cde.pth https://download.pytorch.org/models/resnet18-5c106cde.pth
@@ -126,6 +126,8 @@ jobs:
           test "$(stat -c%s models/musetalkV15/unet.pth)" -gt 1000000000
           test "$(stat -c%s models/sd-vae/diffusion_pytorch_model.bin)" -gt 100000000
           test "$(stat -c%s models/whisper/pytorch_model.bin)" -gt 10000000
+          test "$(stat -c%s models/face-parse-bisent/79999_iter.pth)" -gt 10000000
+          test "$(stat -c%s models/face-parse-bisent/resnet18-5c106cde.pth)" -gt 10000000
           python3 -c "import torch; sd=torch.load('models/musetalkV15/unet.pth', map_location='cpu'); print('unet.pth loads OK, tensors:', len(sd))"
 
       - name: Download materials from Google Drive
