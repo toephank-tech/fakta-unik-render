@@ -1,0 +1,548 @@
+# Lip-sync MuseTalk v1.5 (PyTorch, CPU) di GitHub Actions — satu klip 10 detik, MULTI-WAJAH.
+#
+# Kenapa MuseTalk (dipilih Tupang 2026-12-09 setelah Wav2Lip 4-wajah gagal):
+# Wav2Lip run 48199717214 sukses tapi lip-sync TIDAK jalan (korelasi -0,046;
+# wajah Ibu profil tidak terdeteksi YuNet sehingga slot bergeser, dan model
+# tidak merespons audio). MuseTalk 1.5 (TMElyralab, 7177 bintang, aktif,
+# update terakhir 8 Des 2026) adalah model lip-sync berbeda: inpainting di
+# latent space VAE + audio Whisper, satu langkah per frame, 30fps+ di V100.
+#
+# Pendekatan di workflow ini (driver custom, BUKAN scripts/inference.py bawaan):
+# - Stock inference MuseTalk hanya menangani SATU wajah (mmpose + face_alignment
+#   ambil keypoints[0]) dan butuh paket MMLab yang berat. Driver ini memakai
+#   YuNet ONNX yang sudah terbukti di proyek ini + seed box manual frame 0
+#   (dari speakers.json) untuk melacak sampai 4 wajah, dan hanya memproses
+#   wajah pembicara aktif per segmen. mmpose/face_alignment TIDAK diinstal.
+# - Model yang dipakai: UNet v1.5 + sd-vae-ft-mse + whisper-tiny + BiSeNet
+#   face-parse (untuk blending). Semua jalan di CPU runner gratis.
+#
+# Cara pakai:
+#   1. Zip bahan (clip.mp4 + dialog.wav [48 kHz stereo, 10 dtk] +
+#      dialog_16k.wav [16 kHz mono] + face_detection_yunet_2023mar.onnx +
+#      speakers.json dengan seed_boxes), upload ke Drive "what if",
+#      share "Anyone with the link".
+#   2. Dispatch: DIAGNOSTIK dulu dengan faces=bimo (satu wajah frontal,
+#      memastikan model merespons audio di CPU) — baru faces=all.
+#   3. Unduh artifact, verifikasi lip-sync sebelum dipakai.
+#
+# speakers.json:
+#   {"order": ["ibu","bimo","clara","ayah"],
+#    "ranges": [{"start": 0.1, "end": 2.4, "name": "bimo"}, ...],
+#    "seed_boxes": {"ibu": [x, y, w, h], ...}}  # kotak wajah frame 0, 1280x720
+#
+# Catatan: JANGAN ubah render-video.yml atau workflow lain yang sudah ada.
+
+name: Lip-sync MuseTalk — satu klip
+
+on:
+  workflow_dispatch:
+    inputs:
+      materials_file_id:
+        description: "Google Drive file ID of the materials zip (clip.mp4 + dialog.wav + dialog_16k.wav + yunet onnx + speakers.json with seed_boxes, shared: Anyone with the link)"
+        required: true
+        type: string
+      slug:
+        description: "Slug, e.g. lilin-kecil-keluarga-s2"
+        required: true
+        default: "lilin-kecil-keluarga-s2"
+        type: string
+      faces:
+        description: "Comma-separated speaker names from speakers.json, or 'all'. Diagnostic first: 'bimo'."
+        required: false
+        type: string
+        default: "bimo"
+
+jobs:
+  lipsync:
+    name: MuseTalk ${{ inputs.slug }} (${{ inputs.faces }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: musetalk-pip-v1
+
+      - name: Install ffmpeg + PyTorch CPU + MuseTalk deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg unzip
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet torch==2.0.1+cpu torchvision==0.15.2+cpu --extra-index-url https://download.pytorch.org/whl/cpu
+          python3 -m pip install --quiet "numpy==1.26.4" diffusers==0.30.2 transformers==4.39.2 accelerate==0.28.0 librosa==0.11.0 opencv-python-headless==4.9.0.80 soundfile==0.12.1 einops==0.8.1 "huggingface_hub[cli]==0.30.2" gdown onnxruntime==1.17.3
+          python3 -c "import torch, cv2, numpy, diffusers, transformers, librosa; print('torch', torch.__version__, '| numpy', numpy.__version__, '| cv2', cv2.__version__, '| diffusers', diffusers.__version__)"
+
+      - name: Clone MuseTalk (model code only)
+        run: |
+          git clone --depth 1 https://github.com/TMElyralab/MuseTalk.git MuseTalk
+          ls MuseTalk
+          test -f MuseTalk/musetalk/models/vae.py
+          test -f MuseTalk/musetalk/models/unet.py
+          test -f MuseTalk/musetalk/utils/blending.py
+
+      - name: Cache MuseTalk weights
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: musetalk-models-v15-v1
+
+      - name: Download weights if not cached
+        run: |
+          mkdir -p models/musetalkV15 models/sd-vae models/whisper models/face-parse-bisent
+          if [ ! -s models/musetalkV15/unet.pth ] || [ "$(stat -c%s models/musetalkV15/unet.pth)" -lt 1000000000 ]; then
+            echo "downloading MuseTalk v1.5 unet.pth (HF)..."
+            huggingface-cli download TMElyralab/MuseTalk --local-dir models --include "musetalkV15/musetalk.json" "musetalkV15/unet.pth"
+          fi
+          if [ ! -s models/sd-vae/diffusion_pytorch_model.bin ]; then
+            echo "downloading sd-vae-ft-mse..."
+            huggingface-cli download stabilityai/sd-vae-ft-mse --local-dir models/sd-vae --include "config.json" "diffusion_pytorch_model.bin"
+          fi
+          if [ ! -s models/whisper/pytorch_model.bin ]; then
+            echo "downloading whisper-tiny..."
+            huggingface-cli download openai/whisper-tiny --local-dir models/whisper --include "config.json" "pytorch_model.bin" "preprocessor_config.json"
+          fi
+          if [ ! -s models/face-parse-bisent/79999_iter.pth ]; then
+            echo "downloading face-parse-bisent weights (gdown)..."
+            gdown --id 154JgKpzCPW82qINcVieuPH3fZ2e0P812 -O models/face-parse-bisent/79999_iter.pth
+          fi
+          if [ ! -s models/face-parse-bisent/resnet18-5c106cde.pth ]; then
+            curl -L --fail -o models/face-parse-bisent/resnet18-5c106cde.pth https://download.pytorch.org/models/resnet18-5c106cde.pth
+          fi
+          ls -la models/musetalkV15 models/sd-vae models/whisper models/face-parse-bisent
+          test "$(stat -c%s models/musetalkV15/unet.pth)" -gt 1000000000
+          test "$(stat -c%s models/sd-vae/diffusion_pytorch_model.bin)" -gt 100000000
+          test "$(stat -c%s models/whisper/pytorch_model.bin)" -gt 10000000
+          python3 -c "import torch; sd=torch.load('models/musetalkV15/unet.pth', map_location='cpu'); print('unet.pth loads OK, tensors:', len(sd))"
+
+      - name: Download materials from Google Drive
+        run: |
+          gdown "${{ inputs.materials_file_id }}" -O materials.zip
+          ls -la materials.zip
+          unzip -q materials.zip -d materials
+          find materials -type f | sort
+          test -f materials/clip.mp4
+          test -f materials/dialog.wav
+          test -f materials/dialog_16k.wav
+          test -f materials/face_detection_yunet_2023mar.onnx
+          test -f materials/speakers.json
+          cat materials/speakers.json
+          python3 -c "import json; d=json.load(open('materials/speakers.json')); assert 'seed_boxes' in d, 'speakers.json lacks seed_boxes'; print('seed_boxes OK:', d['seed_boxes'])"
+
+      - name: Write MuseTalk multi-face driver
+        run: |
+          cat > musetalk_driver.py <<'PYEOF'
+          """MuseTalk v1.5 multi-speaker lip-sync driver for GitHub Actions (CPU).
+
+          Avoids MuseTalk's stock preprocessing (mmpose + face_alignment), which only
+          handles ONE face: face boxes come from the proven YuNet ONNX detector with
+          manual seed boxes for frame 0 (from speakers.json). Only the active
+          speaker's frames are processed; all other frames are copied untouched.
+          Includes an audio-sensitivity self-check (mouth change vs mel energy).
+
+          Run from the workspace root so ./models/ resolves (FaceParsing defaults).
+          Models dir layout:
+            models/musetalkV15/unet.pth + musetalk.json
+            models/sd-vae/{config.json, diffusion_pytorch_model.bin}
+            models/whisper/{config.json, pytorch_model.bin, preprocessor_config.json}
+            models/face-parse-bisent/{79999_iter.pth, resnet18-5c106cde.pth}
+          """
+          import argparse, glob, json, os, sys, time, wave
+          import numpy as np
+          import cv2
+
+          # ---------------- mel spectrogram (numpy; same params as the Wav2Lip driver) ----------------
+          SR = 16000; N_FFT = 800; HOP = 200; N_MELS = 80; FMIN = 55; FMAX = 7600
+          MIN_DB = -100.0; REF_DB = 20.0
+
+          def _hz_to_mel(hz):
+              return 2595.0 * np.log10(1.0 + hz / 700.0)
+
+          def _mel_to_hz(mel):
+              return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+          def mel_filterbank():
+              fft_freqs = np.linspace(0, SR / 2, N_FFT // 2 + 1)
+              mel_freqs = np.linspace(_hz_to_mel(FMIN), _hz_to_mel(FMAX), N_MELS + 2)
+              hz_freqs = _mel_to_hz(mel_freqs)
+              bins = np.floor((N_FFT + 1) * hz_freqs / SR).astype(int)
+              fb = np.zeros((N_MELS, N_FFT // 2 + 1))
+              for m in range(1, N_MELS + 1):
+                  f_left, f_center, f_right = bins[m - 1], bins[m], bins[m + 1]
+                  if f_center > f_left:
+                      fb[m - 1, f_left:f_center] = (np.arange(f_left, f_center) - f_left) / (f_center - f_left)
+                  if f_right > f_center:
+                      fb[m - 1, f_center:f_right] = (f_right - np.arange(f_center, f_right)) / (f_right - f_center)
+              enorm = 2.0 / (hz_freqs[2:N_MELS + 2] - hz_freqs[:N_MELS])
+              fb *= enorm[:, np.newaxis]
+              return fb
+
+          def stft(wav):
+              pad = N_FFT // 2
+              y = np.pad(wav, pad, mode="reflect")
+              win = np.hanning(N_FFT + 1)[:-1]
+              n_frames = 1 + (len(y) - N_FFT) // HOP
+              shape = (n_frames, N_FFT)
+              strides = (y.strides[0] * HOP, y.strides[0])
+              frames = np.lib.stride_tricks.as_strided(y, shape=shape, strides=strides)
+              spec = np.fft.rfft(frames * win, n=N_FFT, axis=1)
+              return spec.T
+
+          def melspectrogram(wav):
+              D = stft(wav)
+              mel_basis = mel_filterbank()
+              S = mel_basis @ np.abs(D)
+              S_db = 20 * np.log10(np.maximum(1e-5, S)) - REF_DB
+              return np.clip((S_db - MIN_DB) / (-MIN_DB), 0, 1)
+
+          # ---------------- YuNet face detection (copied from the proven Wav2Lip driver) ----------------
+          ydet = None
+          _ydet_in = None
+
+          def init_detector(yunet_path):
+              global ydet, _ydet_in
+              import onnxruntime as ort
+              ydet = ort.InferenceSession(yunet_path, providers=["CPUExecutionProvider"],
+                                          sess_options=ort.SessionOptions())
+              _ydet_in = ydet.get_inputs()[0].name
+
+          def detect_faces(img, conf_thresh=0.6, nms_thresh=0.4):
+              h, w = img.shape[:2]
+              resized = cv2.resize(img, (640, 640))
+              blob = resized.transpose(2, 0, 1)[None].astype(np.float32)
+              outs = ydet.run(None, {_ydet_in: blob})
+              names = [o.name for o in ydet.get_outputs()]
+              d = dict(zip(names, outs))
+              boxes, scores = [], []
+              for s in (8, 16, 32):
+                  grid = 640 // s
+                  cls = d[f"cls_{s}"][0, :, 0]
+                  obj = d[f"obj_{s}"][0, :, 0]
+                  bb = d[f"bbox_{s}"][0]
+                  sc = cls * obj
+                  for i in np.where(sc > conf_thresh)[0]:
+                      r, c = divmod(int(i), grid)
+                      cx = (bb[i][0] + c) * s
+                      cy = (bb[i][1] + r) * s
+                      bw = np.exp(bb[i][2]) * s
+                      bh = np.exp(bb[i][3]) * s
+                      boxes.append([cx - bw / 2, cy - bh / 2, bw, bh])
+                      scores.append(float(sc[i]))
+              if not boxes:
+                  return []
+              keep = cv2.dnn.NMSBoxes(boxes, scores, conf_thresh, nms_thresh)
+              out = []
+              for k in (keep.flatten() if len(keep) else []):
+                  x, y, bw, bh = boxes[k]
+                  out.append((int(x * w / 640), int(y * h / 640), int(bw * w / 640), int(bh * h / 640)))
+              return out
+
+          def pad_box(box, img_w, img_h, frac=0.08):
+              x, y, w, h = box
+              px, py = int(w * frac), int(h * frac)
+              x1 = max(0, x - px); y1 = max(0, y - py)
+              x2 = min(img_w, x + w + px); y2 = min(img_h, y + h + py)
+              return (x1, y1, x2 - x1, y2 - y1)
+
+          # ---------------- main ----------------
+          def main():
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--video", required=True)
+              ap.add_argument("--audio16", required=True)
+              ap.add_argument("--speakers", required=True)
+              ap.add_argument("--musetalk-dir", required=True)
+              ap.add_argument("--models-dir", required=True)
+              ap.add_argument("--yunet", required=True)
+              ap.add_argument("--faces", default="all")
+              ap.add_argument("--batch-size", type=int, default=4)
+              ap.add_argument("--frames-in", default="frames_in")
+              ap.add_argument("--frames-out", default="frames_out")
+              ap.add_argument("--extra-margin", type=int, default=10)
+              args = ap.parse_args()
+              t0 = time.time()
+
+              with open(args.speakers) as f:
+                  spk = json.load(f)
+              order = list(spk["order"])
+              seeds = {k: tuple(v) for k, v in spk.get("seed_boxes", {}).items()}
+              print("slots (left-to-right):", order, flush=True)
+              print("seed boxes:", seeds, flush=True)
+
+              with wave.open(args.audio16, "rb") as wf:
+                  n = wf.getnframes()
+                  raw = wf.readframes(n)
+              wav = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+              mel = melspectrogram(wav)
+              print("wav samples:", len(wav), "dur:", len(wav) / SR, "mel shape:", mel.shape, flush=True)
+
+              init_detector(args.yunet)
+              os.makedirs(args.frames_in, exist_ok=True)
+              cap = cv2.VideoCapture(args.video)
+              vid_fps = cap.get(cv2.CAP_PROP_FPS)
+              print("video fps:", vid_fps, flush=True)
+              frame_files = []
+              i = 0
+              while True:
+                  ok, frame = cap.read()
+                  if not ok:
+                      break
+                  p = os.path.join(args.frames_in, f"f_{i + 1:03d}.jpg")
+                  cv2.imwrite(p, frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                  frame_files.append(p)
+                  i += 1
+              cap.release()
+              nframes = len(frame_files)
+              print(f"extracted {nframes} frames at {vid_fps} fps", flush=True)
+              assert nframes > 0, "no frames extracted"
+              img_h, img_w = cv2.imread(frame_files[0]).shape[:2]
+
+              # --- pass 1: detect + track faces per frame (seeded at frame 0) ---
+              # Per-slot max snap distance: Ibu is a profile face YuNet usually misses,
+              # so her box must NOT snap onto Bimo's face (centre ~140 px away).
+              max_dist = {name: (80.0 if name == "ibu" else 200.0) for name in order}
+              tracks = {name: {} for name in order}
+              prev = {name: None for name in order}
+              for idx, f in enumerate(frame_files):
+                  img = cv2.imread(f)
+                  faces = detect_faces(img)
+                  if idx == 0:
+                      for name in order:
+                          if name in seeds:
+                              tracks[name][0] = pad_box(seeds[name], img_w, img_h)
+                              prev[name] = tracks[name][0]
+                          elif faces:
+                              cand = sorted(faces, key=lambda b: b[2] * b[3], reverse=True)[:len(order)]
+                              cand = sorted(cand, key=lambda b: b[0])
+                              for nm, box in zip([n for n in order if n not in seeds], cand):
+                                  tracks[nm][0] = pad_box(box, img_w, img_h)
+                                  prev[nm] = tracks[nm][0]
+                      print("frame 0 assignment:", {n: tracks[n].get(0) for n in order}, flush=True)
+                      # annotated frame 0 for verification
+                      ann = img.copy()
+                      colors = {"ibu": (0, 0, 255), "bimo": (0, 255, 0), "clara": (255, 0, 0), "ayah": (255, 255, 0)}
+                      for name in order:
+                          b = tracks[name].get(0)
+                          if b:
+                              x, y, w, h = b
+                              cv2.rectangle(ann, (x, y), (x + w, y + h), colors.get(name, (255, 255, 255)), 3)
+                              cv2.putText(ann, name, (x, max(20, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
+                                          colors.get(name, (255, 255, 255)), 2)
+                      cv2.imwrite("frame0_annotated.png", ann)
+                      continue
+                  centers = [(b[0] + b[2] / 2.0, b[1] + b[3] / 2.0) for b in faces]
+                  used = set()
+                  for name in order:
+                      if prev[name] is None:
+                          continue
+                      pcx = prev[name][0] + prev[name][2] / 2.0
+                      pcy = prev[name][1] + prev[name][3] / 2.0
+                      best, bestd = None, 1e18
+                      for j, (cx, cy) in enumerate(centers):
+                          if j in used:
+                              continue
+                          d = (cx - pcx) ** 2 + (cy - pcy) ** 2
+                          if d < bestd:
+                              bestd, best = d, j
+                      if best is not None and bestd < max_dist[name] ** 2:
+                          used.add(best)
+                          tracks[name][idx] = pad_box(faces[best], img_w, img_h)
+                          prev[name] = tracks[name][idx]
+                      else:
+                          tracks[name][idx] = prev[name]
+                  if idx % 60 == 0:
+                      print(f"detect frame {idx} faces={len(faces)}", flush=True)
+              print("detection done in %.1fs" % (time.time() - t0), flush=True)
+              for name in order:
+                  print(name, "tracked frames:", len(tracks[name]), "first box:", tracks[name].get(0), flush=True)
+
+              def smooth(track):
+                  out = {}
+                  for i in sorted(track):
+                      win = [track[j] for j in range(max(0, i - 2), min(nframes - 1, i + 2) + 1) if j in track]
+                      arr = np.array(win, dtype=float)
+                      out[i] = tuple(np.mean(arr, axis=0).astype(int))
+                  return out
+              tracks = {k: smooth(v) for k, v in tracks.items()}
+
+              ranges = [(float(r["start"]) * vid_fps, float(r["end"]) * vid_fps, r["name"])
+                        for r in spk["ranges"]]
+              print("speaker ranges (frames):", ranges, flush=True)
+              seg_of = {}
+              for a, b, name in ranges:
+                  seg_of[name] = (int(round(a)), int(round(b)))
+
+              faces_to_run = order if args.faces == "all" else [s.strip() for s in args.faces.split(",")]
+              print("faces to process:", faces_to_run, flush=True)
+
+              # --- MuseTalk models (CPU) ---
+              sys.path.insert(0, os.path.abspath(args.musetalk_dir))
+              import torch
+              torch.set_num_threads(4)
+              from musetalk.models.vae import VAE
+              from musetalk.models.unet import UNet, PositionalEncoding
+              from musetalk.utils.audio_processor import AudioProcessor
+              from musetalk.utils.blending import get_image
+              from musetalk.utils.face_parsing import FaceParsing
+              from transformers import WhisperModel
+
+              device = torch.device("cpu")
+              t_load = time.time()
+              vae = VAE(model_path=os.path.join(args.models_dir, "sd-vae"))
+              print("VAE loaded in %.1fs" % (time.time() - t_load), flush=True)
+              unet = UNet(unet_config=os.path.join(args.models_dir, "musetalkV15", "musetalk.json"),
+                          model_path=os.path.join(args.models_dir, "musetalkV15", "unet.pth"),
+                          device=device)
+              print("UNet v1.5 loaded in %.1fs" % (time.time() - t_load), flush=True)
+              pe = PositionalEncoding(d_model=384)
+              weight_dtype = unet.model.dtype
+              audio_processor = AudioProcessor(feature_extractor_path=os.path.join(args.models_dir, "whisper"))
+              whisper = WhisperModel.from_pretrained(os.path.join(args.models_dir, "whisper"))
+              whisper = whisper.to(device=device, dtype=weight_dtype).eval()
+              whisper.requires_grad_(False)
+              print("Whisper loaded in %.1fs" % (time.time() - t_load), flush=True)
+              fp = FaceParsing(left_cheek_width=90, right_cheek_width=90)
+              print("FaceParsing loaded in %.1fs" % (time.time() - t_load), flush=True)
+
+              t_w = time.time()
+              feats, lib_len = audio_processor.get_audio_feature(args.audio16)
+              whisper_chunks = audio_processor.get_whisper_chunk(
+                  feats, device, weight_dtype, whisper, lib_len, fps=int(vid_fps),
+                  audio_padding_length_left=2, audio_padding_length_right=2)
+              print("whisper chunks:", tuple(whisper_chunks.shape), "in %.1fs" % (time.time() - t_w), flush=True)
+              assert whisper_chunks.shape[0] >= nframes, "whisper chunks shorter than frames"
+
+              timesteps = torch.tensor([0], device=device)
+              os.makedirs(args.frames_out, exist_ok=True)
+              done_frames = set()
+              mel_idx_mult = 80.0 / vid_fps
+
+              for name in faces_to_run:
+                  if name not in seg_of:
+                      print(f"WARNING: no range for {name}, skipping", flush=True)
+                      continue
+                  s_f, e_f = seg_of[name]
+                  seg = list(range(s_f, min(e_f, nframes)))
+                  if not seg:
+                      print(f"WARNING: empty segment for {name}", flush=True)
+                      continue
+                  print(f"--- {name}: frames {seg[0]}-{seg[-1]} ({len(seg)} frames) ---", flush=True)
+                  t_seg = time.time()
+                  # VAE-encode face crops (256x256, masked + ref latents each)
+                  latents = []
+                  for idx in seg:
+                      box = tracks[name].get(idx)
+                      img = cv2.imread(frame_files[idx])
+                      x, y, w, h = box
+                      face = img[y:y + h, x:x + w]
+                      face256 = cv2.resize(face, (256, 256), interpolation=cv2.INTER_LANCZOS4)
+                      latents.append(vae.get_latents_for_unet(face256))
+                  print(f"  VAE encode {len(seg)} frames in {(time.time() - t_seg):.1f}s", flush=True)
+                  # cycle trick (stock inference): segment + reversed, for edge context
+                  lat_cycle = latents + latents[::-1]
+                  w_cycle = torch.cat([whisper_chunks[s_f:e_f], whisper_chunks[s_f:e_f].flip(0)], dim=0)
+                  t_inf = time.time()
+                  recons = []
+                  for i in range(0, len(lat_cycle), args.batch_size):
+                      wb = w_cycle[i:i + args.batch_size]
+                      lb = torch.cat(lat_cycle[i:i + args.batch_size], dim=0)
+                      with torch.no_grad():
+                          af = pe(wb)
+                          pred = unet.model(lb, timesteps, encoder_hidden_states=af).sample
+                          recon = vae.decode_latents(pred)
+                      recons.extend(list(recon))
+                      if (i // args.batch_size) % 5 == 0:
+                          print(f"  batch {i}-{min(i + args.batch_size, len(lat_cycle))}/{len(lat_cycle)} "
+                                f"recon range [{float(np.min(recon)):.0f},{float(np.max(recon)):.0f}] "
+                                f"elapsed {(time.time() - t_inf):.1f}s", flush=True)
+                  recons = recons[:len(seg)]
+                  print(f"  UNet+decode {len(seg)} frames in {(time.time() - t_inf):.1f}s", flush=True)
+                  # blend + self-check
+                  mouth_change, mel_energy = [], []
+                  for j, idx in enumerate(seg):
+                      box = tracks[name].get(idx)
+                      x, y, w, h = box
+                      y2 = min(img_h, y + h + args.extra_margin)
+                      res = cv2.resize(recons[j], (w, y2 - y))
+                      img = cv2.imread(frame_files[idx])
+                      orig_crop = cv2.resize(img[y:y2, x:x + w], (256, 256))
+                      mouth_change.append(float(np.mean(np.abs(
+                          recons[j][128:, :, :].astype(np.float32) - orig_crop[128:, :, :].astype(np.float32)))))
+                      mstart = int(idx * mel_idx_mult)
+                      mel_energy.append(float(np.mean(mel[:, mstart:mstart + 16])))
+                      combined = get_image(img, res, [x, y, x + w, y2], mode="jaw", fp=fp)
+                      cv2.imwrite(os.path.join(args.frames_out, f"f_{idx + 1:03d}.jpg"), combined,
+                                  [cv2.IMWRITE_JPEG_QUALITY, 95])
+                      done_frames.add(idx)
+                  if len(mouth_change) > 10:
+                      cc = float(np.corrcoef(np.array(mouth_change), np.array(mel_energy))[0, 1])
+                      print(f"  AUDIO-SENSITIVITY CHECK {name}: mouth-change vs mel-energy correlation = {cc:.3f} "
+                            f"(dead model ~0.10; working model must be clearly higher)", flush=True)
+                  print(f"  {name} done in {(time.time() - t_seg):.1f}s", flush=True)
+
+              for idx in range(nframes):
+                  if idx not in done_frames:
+                      img = cv2.imread(frame_files[idx])
+                      cv2.imwrite(os.path.join(args.frames_out, f"f_{idx + 1:03d}.jpg"), img,
+                                  [cv2.IMWRITE_JPEG_QUALITY, 95])
+              print("DONE in %.1f min, total frames out: %d (processed %d)" % (
+                  (time.time() - t0) / 60, len(glob.glob(os.path.join(args.frames_out, "*.jpg"))), len(done_frames)), flush=True)
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python3 -m py_compile musetalk_driver.py && echo "driver compiles OK" && wc -l musetalk_driver.py
+
+      - name: Run MuseTalk multi-face driver
+        run: |
+          python3 musetalk_driver.py \
+            --video materials/clip.mp4 \
+            --audio16 materials/dialog_16k.wav \
+            --speakers materials/speakers.json \
+            --yunet materials/face_detection_yunet_2023mar.onnx \
+            --musetalk-dir MuseTalk \
+            --models-dir models \
+            --faces "${{ inputs.faces }}" \
+            --batch-size 4 \
+            --frames-in frames_in \
+            --frames-out frames_out
+          ls frames_out | wc -l
+
+      - name: Assemble 1152x768 clip + upscale 1920x1080
+        run: |
+          mkdir -p out
+          cp frame0_annotated.png out/ 2>/dev/null || true
+          ffmpeg -y -v error -framerate 24 -i frames_out/f_%03d.jpg -i materials/dialog.wav \
+            -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 192k -shortest \
+            "out/${{ inputs.slug }}-musetalk-1152.mp4"
+          ffmpeg -y -v error -i "out/${{ inputs.slug }}-musetalk-1152.mp4" \
+            -vf scale=1920:1080:flags=lanczos -c:v libx264 -pix_fmt yuv420p -c:a copy \
+            "out/${{ inputs.slug }}-musetalk-1080p.mp4"
+          ls -la out/
+
+      - name: QC (ffprobe)
+        run: |
+          for f in out/*.mp4; do
+            echo "== $f"
+            ffprobe -v error -show_entries format=duration -show_entries stream=codec_name,width,height,r_frame_rate -of default=noprint_wrappers=1 "$f"
+          done | tee out/probe.txt
+
+      - name: Upload lip-synced clip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.slug }}-musetalk
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
