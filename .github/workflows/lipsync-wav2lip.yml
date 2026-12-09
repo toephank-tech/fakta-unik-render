@@ -92,7 +92,9 @@ jobs:
           fi
           ls -la "$CKPT"
           test "$(stat -c%s "$CKPT")" -gt 100000000
-          python3 -c "import zipfile; z=zipfile.ZipFile('$CKPT'); print('checkpoint zip OK, entries:', len(z.namelist()))"
+          # NOTE: wav2lip_gan.pth is a legacy (non-zip) torch.save file, so do
+          # NOT validate it with zipfile — load it with torch instead.
+          python3 -c "import torch; ckpt = torch.load('$CKPT', map_location='cpu'); s = ckpt['state_dict'] if isinstance(ckpt, dict) and 'state_dict' in ckpt else ckpt; print('checkpoint loads OK, tensors:', len(s))"
 
       - name: Download materials from Google Drive
         run: |
