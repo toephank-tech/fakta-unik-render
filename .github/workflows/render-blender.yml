@@ -1,0 +1,69 @@
+name: Render Blender
+
+on:
+  workflow_dispatch:
+    inputs:
+      scene:
+        description: "Scene script path in repo"
+        required: true
+        default: "blender/scenes/water_pump.py"
+      slug:
+        description: "Output slug"
+        required: true
+        default: "water-pump"
+      start_frame:
+        description: "Start frame"
+        required: true
+        default: "1"
+      end_frame:
+        description: "End frame"
+        required: true
+        default: "240"
+      width:
+        description: "Width"
+        required: true
+        default: "720"
+      height:
+        description: "Height"
+        required: true
+        default: "1280"
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blender + xvfb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgl1 libegl1 libxkbcommon0 libsm6 ffmpeg > /dev/null
+          curl -sL -o /tmp/blender.tar.xz https://download.blender.org/release/Blender4.2/blender-4.2.9-linux-x64.tar.xz
+          mkdir -p /tmp/blender && tar -xf /tmp/blender.tar.xz -C /tmp/blender --strip-components=1
+          /tmp/blender/blender --version | head -1
+
+      - name: Render animation
+        run: |
+          mkdir -p out/frames
+          xvfb-run -a /tmp/blender/blender -b --factory-startup \
+            --python "${{ inputs.scene }}" \
+            --render-output "$PWD/out/frames/frame_" \
+            --render-format PNG \
+            --render-anim \
+            -- ${{ inputs.start_frame }} ${{ inputs.end_frame }} ${{ inputs.width }} ${{ inputs.height }}
+          ls out/frames | head; ls out/frames | wc -l
+
+      - name: Encode MP4
+        run: |
+          ffmpeg -y -framerate 30 -start_number ${{ inputs.start_frame }} \
+            -i out/frames/frame_%04d.png \
+            -c:v libx264 -pix_fmt yuv420p -crf 18 -preset medium \
+            "out/${{ inputs.slug }}.mp4"
+          ffprobe -v error -show_entries format=duration,size -show_entries stream=width,height,r_frame_rate,nb_frames -of default=noprint_wrappers=1 "out/${{ inputs.slug }}.mp4"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blender-${{ inputs.slug }}
+          path: out/${{ inputs.slug }}.mp4
+          retention-days: 7
