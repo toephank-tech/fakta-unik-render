@@ -136,8 +136,8 @@ for s in scenes:
         direction = s.get('direction', 'in')
         if not (0 <= fx <= 1 and 0 <= fy <= 1):
             raise SystemExit(f"scene {s['n']}: focus_x/focus_y must be 0..1, got {fx},{fy}")
-        if direction not in ('in', 'out'):
-            raise SystemExit(f"scene {s['n']}: direction must be in|out, got {direction}")
+        if direction not in ('in', 'out', 'zin', 'zout', 'left', 'right'):
+            raise SystemExit(f"scene {s['n']}: direction must be in|out|zin|zout|left|right, got {direction}")
         parts.append(f"{s['n']}:image:{s['file']}:{secs}:{fx}:{fy}:{direction}")
     else:
         raise SystemExit(f"unknown scene type: {s['type']}")
@@ -297,13 +297,26 @@ for entry in $SCENE_LIST; do
   parse_entry "$entry"
   [[ "$S_TYPE" == "image" ]] || continue
   [[ -f "$WORKDIR/$S_VAL" ]] || fail "image missing: $WORKDIR/$S_VAL (scene $S_N)"
-  [[ "$S_DIR" == "in" || "$S_DIR" == "out" ]] \
-    || fail "image scene $S_N: direction must be in|out, got '$S_DIR'"
+  [[ "$S_DIR" == "in" || "$S_DIR" == "out" || "$S_DIR" == "zin" || "$S_DIR" == "zout" || "$S_DIR" == "left" || "$S_DIR" == "right" ]] \
+    || fail "image scene $S_N: direction must be in|out|zin|zout|left|right, got '$S_DIR'"
   FRAMES="$(awk -v s="$S_SECS" 'BEGIN { printf "%d", int(s * 30 + 0.5) }')"
   [[ "$FRAMES" -ge 2 ]] || fail "image scene $S_N: seconds $S_SECS too short (need >= 2 frames)"
   NFR=$(( FRAMES - 1 ))
-  if [[ "$S_DIR" == "in" ]]; then ZEXPR="z='1+on/${NFR}'"; else ZEXPR="z='2-on/${NFR}'"; fi
-  XEXPR="x='min(max(${S_FX}*iw-iw/zoom/2,0),iw-iw/zoom)'"
+  # Gentle lyric-video moves (additive, 18 Dec 2026): zin/zout = slow
+  # 1.00<->1.15 zoom on the focus; left/right = constant 1.18 zoom with
+  # the window panning across the frame (right: window moves right).
+  if [[ "$S_DIR" == "in" ]]; then ZEXPR="z='1+on/${NFR}'"
+  elif [[ "$S_DIR" == "out" ]]; then ZEXPR="z='2-on/${NFR}'"
+  elif [[ "$S_DIR" == "zin" ]]; then ZEXPR="z='1+0.15*on/${NFR}'"
+  elif [[ "$S_DIR" == "zout" ]]; then ZEXPR="z='1.15-0.15*on/${NFR}'"
+  else ZEXPR="z='1.18'"; fi
+  if [[ "$S_DIR" == "right" ]]; then
+    XEXPR="x='(iw-iw/zoom)*on/${NFR}'"
+  elif [[ "$S_DIR" == "left" ]]; then
+    XEXPR="x='(iw-iw/zoom)*(1-on/${NFR})'"
+  else
+    XEXPR="x='min(max(${S_FX}*iw-iw/zoom/2,0),iw-iw/zoom)'"
+  fi
   YEXPR="y='min(max(${S_FY}*ih-ih/zoom/2,0),ih-ih/zoom)'"
   VF="scale=$(( WIDTH * 2 )):$(( HEIGHT * 2 )):flags=lanczos,zoompan=${ZEXPR}:${XEXPR}:${YEXPR}:d=${FRAMES}:s=${WIDTH}x${HEIGHT}:fps=30"
   log "image scene $S_N ($S_VAL, ${S_SECS}s, ${S_DIR}, focus ${S_FX},${S_FY}) -> seg/seg_s${S_N}.mp4"
