@@ -303,17 +303,17 @@ for entry in $SCENE_LIST; do
   [[ "$FRAMES" -ge 2 ]] || fail "image scene $S_N: seconds $S_SECS too short (need >= 2 frames)"
   NFR=$(( FRAMES - 1 ))
   # Gentle lyric-video moves (additive, 18 Dec 2026): zin/zout = slow
-  # 1.00<->1.15 zoom on the focus; left/right = constant 1.18 zoom with
+  # 1.00<->1.22 zoom on the focus; left/right = constant 1.32 zoom with
   # the window panning across the frame (right: window moves right).
   if [[ "$S_DIR" == "in" ]]; then ZEXPR="z='1+on/${NFR}'"
   elif [[ "$S_DIR" == "out" ]]; then ZEXPR="z='2-on/${NFR}'"
-  elif [[ "$S_DIR" == "zin" ]]; then ZEXPR="z='1+0.15*on/${NFR}'"
-  elif [[ "$S_DIR" == "zout" ]]; then ZEXPR="z='1.15-0.15*on/${NFR}'"
-  else ZEXPR="z='1.18'"; fi
+  elif [[ "$S_DIR" == "zin" ]]; then ZEXPR="z='1+0.22*on/${NFR}'"
+  elif [[ "$S_DIR" == "zout" ]]; then ZEXPR="z='1.22-0.22*on/${NFR}'"
+  else ZEXPR="z='1.32'"; fi
   if [[ "$S_DIR" == "right" ]]; then
-    XEXPR="x='min(max(${S_FX}*iw-iw/zoom/2+(on/${NFR}-0.5)*0.12*iw,0),iw-iw/zoom)'"
+    XEXPR="x='min(max(${S_FX}*iw-iw/zoom/2,0.07*iw),iw-iw/zoom-0.07*iw)+(on/${NFR}-0.5)*0.14*iw'"
   elif [[ "$S_DIR" == "left" ]]; then
-    XEXPR="x='min(max(${S_FX}*iw-iw/zoom/2+(0.5-on/${NFR})*0.12*iw,0),iw-iw/zoom)'"
+    XEXPR="x='min(max(${S_FX}*iw-iw/zoom/2,0.07*iw),iw-iw/zoom-0.07*iw)+(0.5-on/${NFR})*0.14*iw'"
   else
     XEXPR="x='min(max(${S_FX}*iw-iw/zoom/2,0),iw-iw/zoom)'"
   fi
@@ -499,7 +499,7 @@ fi
 # start+min(9, dur-1)s; PSNR < 5 dB (or identical frames) means the scene
 # is effectively static.
 {
-  echo "movement check (PSNR frame+1s vs frame+min(9,dur-1)s per scene; warn if < 5 dB):"
+  echo "movement check (PSNR frame+1s vs frame+min(9,dur-1)s per scene; warn if > 22 dB (high PSNR = near-static)):"
 } >> "$QC_REPORT"
 OFFSET=0
 for entry in $SCENE_LIST; do
@@ -517,7 +517,7 @@ for entry in $SCENE_LIST; do
     PSNR_VAL="${PSNR_OUT#average:}"
     if [[ "$PSNR_VAL" == "inf" ]]; then
       echo "  scene $n: WARN identical frames (PSNR inf) — static scene?" >> "$QC_REPORT"
-    elif awk -v p="$PSNR_VAL" 'BEGIN { exit (p < 5) ? 0 : 1 }'; then
+    elif awk -v p="$PSNR_VAL" 'BEGIN { exit (p > 22) ? 0 : 1 }'; then
       echo "  scene $n: WARN low movement (PSNR ${PSNR_VAL} dB)" >> "$QC_REPORT"
     else
       echo "  scene $n: movement OK (PSNR ${PSNR_VAL} dB)" >> "$QC_REPORT"
