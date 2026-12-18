@@ -311,9 +311,9 @@ for entry in $SCENE_LIST; do
   elif [[ "$S_DIR" == "zout" ]]; then ZEXPR="z='1.15-0.15*on/${NFR}'"
   else ZEXPR="z='1.18'"; fi
   if [[ "$S_DIR" == "right" ]]; then
-    XEXPR="x='(iw-iw/zoom)*on/${NFR}'"
+    XEXPR="x='min(max(${S_FX}*iw-iw/zoom/2+(on/${NFR}-0.5)*0.12*iw,0),iw-iw/zoom)'"
   elif [[ "$S_DIR" == "left" ]]; then
-    XEXPR="x='(iw-iw/zoom)*(1-on/${NFR})'"
+    XEXPR="x='min(max(${S_FX}*iw-iw/zoom/2+(0.5-on/${NFR})*0.12*iw,0),iw-iw/zoom)'"
   else
     XEXPR="x='min(max(${S_FX}*iw-iw/zoom/2,0),iw-iw/zoom)'"
   fi
